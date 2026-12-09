@@ -158,7 +158,6 @@ namespace PlayersTab {
         std::unordered_set<Game::PlayerId> ghostedBeforeFiftyPercentIds;
         bool allowFourImpostors = true;
         std::unordered_set<Game::PlayerId> drainFarmingMeUsedPlayerIds;
-        bool legacyFarmingRoundFailed = false;
         std::unordered_map<Game::PlayerId, int> legacyFarmingFailureStreak;
         std::unordered_set<Game::PlayerId> deferredFarmingRetryIds;
         std::unordered_set<Game::PlayerId> deferredFarmingRetryUsedIds;
@@ -225,6 +224,7 @@ namespace PlayersTab {
     static bool xpRoleAssignmentStarted = false;
     static bool xpRoleAssignmentComplete = false;
     static bool xpFarmingCycleAnnouncementPending = false;
+    static bool xpFarmingSummarySentForLobby = false;
     static bool xpControllerPreviousNoGameEnd = false;
     static bool xpControllerOwnsNoGameEnd = false;
     static bool xpFarmingConfirmationMode = true;
@@ -240,7 +240,6 @@ namespace PlayersTab {
     static bool xpAllowFourImpostors = true;
     static std::chrono::steady_clock::time_point xpRoundStartedAt;
     static std::unordered_set<Game::PlayerId> xpDrainFarmingMeUsedPlayerIds;
-    static bool xpLegacyFarmingRoundFailed = false;
     static bool xpDrainFarmingPromptMode = true;
     static bool xpDrainFarmingPromptResponse = false;
     static bool xpDrainFarmingPromptResponseWindowStarted = false;
@@ -489,6 +488,15 @@ namespace PlayersTab {
         const std::string chatMessage = SanitizeXpControllerChatText(message);
         if (chatMessage.empty()) return false;
 
+        auto postDelay = std::chrono::seconds::zero();
+        if (!xpPendingChatMessages.empty()) {
+            auto& previousLastMessage = xpPendingChatMessages.back();
+            postDelay = previousLastMessage.delayAfterSend;
+            if (postDelay > std::chrono::seconds::zero()) {
+                xpRoundChatPostDelaySeconds -= postDelay.count();
+                previousLastMessage.delayAfterSend = std::chrono::seconds::zero();
+            }
+        }
         if (xpPendingChatMessages.empty()) {
             xpRoundChatBatchStartedAt = std::chrono::steady_clock::now();
         }
@@ -511,6 +519,10 @@ namespace PlayersTab {
             ++queuedChunks;
             start = end;
             while (start < chatMessage.size() && chatMessage[start] == ' ') ++start;
+        }
+        if (queuedChunks > 0 && postDelay > xpPendingChatMessages.back().delayAfterSend) {
+            xpPendingChatMessages.back().delayAfterSend = postDelay;
+            xpRoundChatPostDelaySeconds += postDelay.count();
         }
         xpRoundChatMessageCount += queuedChunks;
         if (queuedChunks > 0) xpRoundChatPostDelaySeconds += delayAfterSend.count();
@@ -554,7 +566,8 @@ namespace PlayersTab {
         }
         if (xpPendingChatMessages.empty() || !IsInLobby()) return;
 
-        if (now < xpNextChatSendAt || State.ChatCooldown < 3.f) return;
+        if (now < xpNextChatSendAt || now < xpPostChatDeadline
+            || State.ChatCooldown < 3.f) return;
         if (!CanSendXpControllerChat()) return;
 
         auto queuedMessage = std::move(xpPendingChatMessages.front());
@@ -576,10 +589,17 @@ namespace PlayersTab {
         }
     }
 
+    static void SetXpControllerChatQueuePostDelay(std::chrono::seconds delayAfterSend) {
+        if (xpPendingChatMessages.empty()) return;
+        auto& lastMessage = xpPendingChatMessages.back();
+        xpRoundChatPostDelaySeconds -= lastMessage.delayAfterSend.count();
+        lastMessage.delayAfterSend = delayAfterSend;
+        xpRoundChatPostDelaySeconds += delayAfterSend.count();
+    }
+
     static void BroadcastXpControllerPlayerList(
         const std::string& label,
-        const std::vector<std::string>& names,
-        std::chrono::seconds delayAfterSend = std::chrono::seconds::zero()) {
+        const std::vector<std::string>& names) {
         constexpr size_t maxChatLength = 100;
         const std::string prefix = label + ":";
         std::vector<std::string> chatNames;
@@ -587,21 +607,12 @@ namespace PlayersTab {
         for (const auto& name : names) chatNames.push_back(XpControllerChatName(name));
         std::string message = prefix;
         bool hasNames = false;
-        const size_t firstPendingMessage = xpPendingChatMessages.size();
         const auto flushMessage = [&]() {
             QueueXpControllerChat(message);
-        };
-        const auto delayAfterLastMessage = [&]() {
-            if (delayAfterSend > std::chrono::seconds::zero()
-                && xpPendingChatMessages.size() > firstPendingMessage) {
-                xpPendingChatMessages.back().delayAfterSend = delayAfterSend;
-                xpRoundChatPostDelaySeconds += delayAfterSend.count();
-            }
         };
 
         if (chatNames.empty()) {
             QueueXpControllerChat(message + " none");
-            delayAfterLastMessage();
             return;
         }
         for (const auto& name : chatNames) {
@@ -620,14 +631,16 @@ namespace PlayersTab {
             }
         }
         if (hasNames || message != prefix) flushMessage();
-        delayAfterLastMessage();
     }
 
     static void BroadcastXpControllerSummary() {
         std::vector<Game::PlayerId> participantIds;
+        std::unordered_map<std::string, size_t> displayNameCounts;
         participantIds.reserve(xpTrackedPlayers.size());
         for (const auto& [playerId, tracked] : xpTrackedPlayers) {
-            if (!tracked.is_host) participantIds.push_back(playerId);
+            if (tracked.is_host) continue;
+            participantIds.push_back(playerId);
+            ++displayNameCounts[XpControllerChatName(tracked.name)];
         }
         std::sort(participantIds.begin(), participantIds.end());
 
@@ -635,15 +648,21 @@ namespace PlayersTab {
         std::vector<std::string> stillNeedFarming;
         for (const auto playerId : participantIds) {
             const auto& tracked = xpTrackedPlayers.at(playerId);
+            const std::string displayName = XpControllerChatName(tracked.name);
+            const std::string listName = displayNameCounts.at(displayName) > 1
+                ? std::format("{} (ID {})", displayName, playerId)
+                : displayName;
             const bool completed = xpFarmingCompletedPlayerIds.contains(playerId)
                 || tracked.has_completed_objective;
             if (completed) {
-                farmedThisRound.push_back(tracked.name);
+                farmedThisRound.push_back(listName);
             }
-            if (!completed) stillNeedFarming.push_back(tracked.name);
+            else {
+                stillNeedFarming.push_back(listName);
+            }
         }
         BroadcastXpControllerPlayerList("FARMED", farmedThisRound);
-        BroadcastXpControllerPlayerList("NEED", stillNeedFarming, xpFarmingAnnouncementDelay);
+        BroadcastXpControllerPlayerList("NEED", stillNeedFarming);
     }
 
     template <typename Map>
@@ -1377,8 +1396,9 @@ namespace PlayersTab {
                 }
                 const auto tracked = xpTrackedPlayers.find(playerId);
                 if (tracked == xpTrackedPlayers.end() || tracked->second.needs_rejoin
-                    || tracked->second.level_normalization_deferred)
+                    || tracked->second.level_normalization_deferred) {
                     continue;
+                }
                 if (impostors.size() >= static_cast<size_t>((std::max)(teamCap, 0))) {
                     stillConnected.push_back(playerId);
                     continue;
@@ -1510,8 +1530,12 @@ namespace PlayersTab {
         }
 
         if (unearnedOnly && impostors.empty()) {
-            xpControllerPhase = XpControllerPhase::LOBBY_EVAL;
-            xpControllerStage = XpControllerStage::EvaluateLobby;
+            xpControllerStage = XpControllerStage::LobbyDelay;
+            xpControllerDeadline = std::chrono::steady_clock::now()
+                + xpFarmingLobbyGraceDuration;
+            LogXpControllerEvent(std::format(
+                "No eligible farming Impostors are currently connected; waiting {}s before retrying assignment without announcing a new farming result.",
+                xpFarmingLobbyGraceDuration.count()));
             return false;
         }
 
@@ -1630,8 +1654,7 @@ namespace PlayersTab {
 
     static void SampleXpRoundLevels() {
         if (xpProgressMode == XpProgressMode::LegacyChat
-            || (xpControllerPhase != XpControllerPhase::FARMING_ROUND
-                && xpControllerPhase != XpControllerPhase::ROLLOVER_LOOP))
+            || xpControllerPhase != XpControllerPhase::ROLLOVER_LOOP)
             return;
 
         for (const auto& [playerId, baseline] : xpRoundLevelBaselines) {
@@ -1666,21 +1689,14 @@ namespace PlayersTab {
         return xpNoActiveFarmingImpostors;
     }
 
-    static void CaptureXpRoundLevelBaselines(bool farmingRound) {
+    static void CaptureXpDrainLevelBaselines() {
         xpRoundLevelBaselines.clear();
         xpRoundLevelPeaks.clear();
         std::vector<Game::PlayerId> captureIds;
-        if (farmingRound) {
-            for (const auto playerId : xpRoundImpostorIds) {
-                if (IsXpRoundAssignedImpostor(playerId)) captureIds.push_back(playerId);
-            }
-        }
-        else {
-            for (const auto& [playerId, tracked] : xpTrackedPlayers) {
-                if (!tracked.is_host && tracked.connected && tracked.drain_eligible
-                    && !tracked.drain_plateaued)
-                    captureIds.push_back(playerId);
-            }
+        for (const auto& [playerId, tracked] : xpTrackedPlayers) {
+            if (!tracked.is_host && tracked.connected && tracked.drain_eligible
+                && !tracked.drain_plateaued)
+                captureIds.push_back(playerId);
         }
 
         for (const auto playerId : captureIds) {
@@ -1689,72 +1705,6 @@ namespace PlayersTab {
             xpRoundLevelBaselines[playerId] = level;
             xpRoundLevelPeaks[playerId] = level;
         }
-    }
-
-    static bool EvaluateXpLevelFarmingRound() {
-        size_t completedCount = 0;
-        std::string resultSummary = "FARMING LEVEL RESULT: ";
-        for (const auto playerId : xpRoundImpostorIds) {
-            auto tracked = xpTrackedPlayers.find(playerId);
-            if (tracked == xpTrackedPlayers.end() || tracked->second.is_host
-                || !IsXpRoundAssignedImpostor(playerId)) {
-                LogXpControllerEvent(std::format(
-                    "Skipping farming level evaluation for playerId={} because they were not an assigned Impostor in this round.",
-                    playerId));
-                continue;
-            }
-
-            const uint32_t currentLevel = GetXpObservedLevel(playerId);
-            const auto baseline = xpRoundLevelBaselines.find(playerId);
-            const auto peak = xpRoundLevelPeaks.find(playerId);
-            const uint32_t highestObservedLevel = peak == xpRoundLevelPeaks.end()
-                ? currentLevel : (std::max)(currentLevel, peak->second);
-            const bool leveledUp = tracked->second.connected
-                && !tracked->second.disconnected_during_farming_round
-                && baseline != xpRoundLevelBaselines.end()
-                && baseline->second != 0
-                && highestObservedLevel == baseline->second + 1;
-
-            tracked->second.has_earned_xp = leveledUp;
-            tracked->second.has_completed_objective = leveledUp;
-            tracked->second.farmed_this_round = leveledUp;
-            if (leveledUp) {
-                xpFarmingCompletedPlayerIds.insert(playerId);
-                xpFarmingRetryPlayerIds.erase(playerId);
-                tracked->second.drain_eligible = true;
-                ++completedCount;
-            }
-            else {
-                if (tracked->second.has_lobby_base_level
-                    && baseline != xpRoundLevelBaselines.end()
-                    && baseline->second < tracked->second.lobby_base_level
-                    && highestObservedLevel >= tracked->second.lobby_base_level) {
-                    tracked->second.level_patch_rejoin_required = true;
-                    tracked->second.needs_rejoin = true;
-                    tracked->second.disconnected_after_rejoin_request = false;
-                    QueueXpControllerChat(std::format(
-                        "{}'s level changed to the saved/base range; rejoin the lobby to refresh it.",
-                        XpControllerChatName(tracked->second.name)));
-                }
-                xpFarmingCompletedPlayerIds.erase(playerId);
-                xpFarmingRetryPlayerIds.insert(playerId);
-            }
-
-            if (resultSummary != "FARMING LEVEL RESULT: ") resultSummary += ", ";
-            resultSummary += std::format("{} {}",
-                XpControllerChatName(tracked->second.name),
-                leveledUp ? "leveled up" : "retry");
-            LogXpControllerEvent(std::format(
-                "Farming level result: playerId={}, name='{}', baseline={}, current={}, highestObserved={}, protectedTargetKills={}, expectedExactlyOneLevel={}, patchRejoinRequired={}.",
-                playerId, tracked->second.name,
-                baseline == xpRoundLevelBaselines.end() ? 0 : baseline->second,
-                currentLevel, highestObservedLevel,
-                xpRoundProtectedKillCounts.contains(playerId)
-                    ? xpRoundProtectedKillCounts.at(playerId) : 0,
-                leveledUp, tracked->second.level_patch_rejoin_required));
-        }
-        QueueXpControllerChat(resultSummary + ".");
-        return completedCount == xpRoundImpostorIds.size();
     }
 
     static bool EvaluateXpLevelDrainRound() {
@@ -1984,7 +1934,11 @@ namespace PlayersTab {
                 "Drain level sample marked unknown because participant disconnected during the round/lobby sample window: playerId={}, name='{}'.",
                 playerId, tracked->second.name));
         }
+        const bool farmingMatchInProgress =
+            xpControllerStage == XpControllerStage::MatchTimer
+            || xpControllerStage == XpControllerStage::AwaitingLobby;
         if (xpControllerPhase != XpControllerPhase::FARMING_ROUND
+            || !farmingMatchInProgress
             || std::find(
                 xpRoundImpostorIds.begin(), xpRoundImpostorIds.end(), playerId)
                 == xpRoundImpostorIds.end()) return;
@@ -1995,7 +1949,7 @@ namespace PlayersTab {
         xpFarmingCompletedPlayerIds.erase(playerId);
         xpFarmingRetryPlayerIds.insert(playerId);
         LogXpControllerEvent(std::format(
-            "Assigned farming participant disconnected; completion revoked pending a later successful batch: playerId={}, name='{}'.",
+            "Assigned farming participant disconnected during the active match/transition; completion revoked pending a later successful batch: playerId={}, name='{}'.",
             playerId, tracked->second.name));
     }
 
@@ -2141,6 +2095,32 @@ namespace PlayersTab {
             });
 
         std::unordered_set<Game::PlayerId> assignedTargets;
+        std::unordered_map<Game::PlayerId, PlayerControl*> retainedTargets;
+        for (const auto impostorId : xpRoundImpostorIds) {
+            auto impostor = GetPlayerControlById(impostorId);
+            auto impostorData = impostor == nullptr ? nullptr : GetPlayerData(impostor);
+            if (impostor == nullptr || impostorData == nullptr || impostorData->fields.IsDead)
+                continue;
+
+            const auto previous = xpFarmingTargetAssignments.find(impostorId);
+            if (previous == xpFarmingTargetAssignments.end()) continue;
+
+            const auto assignmentIndex = static_cast<size_t>(std::distance(
+                xpRoundImpostorIds.begin(),
+                std::find(xpRoundImpostorIds.begin(), xpRoundImpostorIds.end(), impostorId)));
+            if (assignmentIndex >= xpFarmingVentIds.size()) continue;
+
+            auto oldTarget = GetPlayerControlById(previous->second);
+            auto oldTargetData = oldTarget == nullptr ? nullptr : GetPlayerData(oldTarget);
+            if (oldTarget == nullptr || oldTargetData == nullptr || oldTargetData->fields.IsDead
+                || assignedTargets.contains(previous->second)
+                || std::find(protectedPlayers.begin(), protectedPlayers.end(), oldTarget)
+                    == protectedPlayers.end()) continue;
+
+            retainedTargets[impostorId] = oldTarget;
+            assignedTargets.insert(previous->second);
+        }
+
         for (const auto impostorId : xpRoundImpostorIds) {
             auto impostor = GetPlayerControlById(impostorId);
             auto impostorData = impostor == nullptr ? nullptr : GetPlayerData(impostor);
@@ -2155,23 +2135,15 @@ namespace PlayersTab {
                     xpFarmingVentIds.size(), xpRoundImpostorIds.size()));
                 break;
             }
-            PlayerControl* target = nullptr;
             const auto previous = xpFarmingTargetAssignments.find(impostorId);
-            if (previous != xpFarmingTargetAssignments.end()
-                && !assignedTargets.contains(previous->second)) {
-                auto oldTarget = GetPlayerControlById(previous->second);
-                auto oldTargetData = oldTarget == nullptr ? nullptr : GetPlayerData(oldTarget);
-                if (oldTarget != nullptr && oldTargetData != nullptr
-                    && !oldTargetData->fields.IsDead
-                    && std::find(protectedPlayers.begin(), protectedPlayers.end(), oldTarget)
-                        != protectedPlayers.end()) {
-                    target = oldTarget;
-                }
-            }
+            PlayerControl* target = nullptr;
+            const auto retained = retainedTargets.find(impostorId);
+            if (retained != retainedTargets.end()) target = retained->second;
             if (target == nullptr) {
                 for (auto candidate : protectedPlayers) {
                     if (!assignedTargets.contains(candidate->fields.PlayerId)) {
                         target = candidate;
+                        assignedTargets.insert(candidate->fields.PlayerId);
                         break;
                     }
                 }
@@ -2180,7 +2152,6 @@ namespace PlayersTab {
 
             const bool targetChanged = previous == xpFarmingTargetAssignments.end()
                 || previous->second != target->fields.PlayerId;
-            assignedTargets.insert(target->fields.PlayerId);
             xpFarmingTargetAssignments[impostorId] = target->fields.PlayerId;
             const auto ventAssignment = xpFarmingVentAssignments.find(impostorId);
             const bool newVentAssignment = ventAssignment == xpFarmingVentAssignments.end();
@@ -2594,16 +2565,14 @@ namespace PlayersTab {
             BeginXpLevelNormalizationRound();
             return;
         }
+        xpRoundLevelBaselines.clear();
+        xpRoundLevelPeaks.clear();
         if (!ConfigureMatchCycleTeams(true)) return;
         xpRoundShieldFailure = false;
         xpRoundShieldFailureWaived = false;
         xpRoundFailureDetectedBeforeFiftyPercent = false;
         xpNoActiveFarmingImpostors = false;
-        xpLegacyFarmingRoundFailed = false;
         xpRoundStartedAt = {};
-        if (xpProgressMode != XpProgressMode::LegacyChat) {
-            CaptureXpRoundLevelBaselines(true);
-        }
         xpFarmingConfirmationResponses.clear();
         xpFarmingConfirmationPending = false;
         if (xpFarmingCycleAnnouncementPending) {
@@ -2655,7 +2624,7 @@ namespace PlayersTab {
             tracked.disconnected_during_drain_round = false;
         }
         if (xpProgressMode != XpProgressMode::LegacyChat) {
-            CaptureXpRoundLevelBaselines(false);
+            CaptureXpDrainLevelBaselines();
         }
         xpControllerPhase = XpControllerPhase::ROLLOVER_LOOP;
         xpDrainMeetingAnnouncementPending = false;
@@ -3026,103 +2995,21 @@ namespace PlayersTab {
                 xpDrainRoundsTarget));
         }
         else {
-            if (!xpRoundFailureDetectedBeforeFiftyPercent
-                && HasXpFarmingRoundFailure()
-                && HasXpRoundPassedFiftyPercent()) {
-                xpRoundShieldFailureWaived = true;
-            }
-            if (xpProgressMode != XpProgressMode::LegacyChat
-                && HasXpFarmingRoundFailure()
-                && !xpRoundShieldFailureWaived) {
+            if (xpRoundFailureDetectedBeforeFiftyPercent
+                || HasXpFarmingRoundFailure()) {
                 LogXpControllerEvent(std::format(
-                    "Farming safety failure recorded before level evaluation; assigned players will be evaluated from sampled level evidence after the lobby grace. {}",
+                    "Farming safety failure recorded; each assigned farmer will be evaluated individually by disconnect/early-ghost outcome. {}",
                     BuildXpControllerDiagnostics()));
             }
-            if (xpProgressMode != XpProgressMode::LegacyChat) {
-                xpControllerStage = XpControllerStage::LobbyDelay;
-                xpControllerDeadline = std::chrono::steady_clock::now()
-                    + xpFarmingLobbyGraceDuration;
-                LogXpControllerEvent(
-                    "Farming level evaluation deferred through the lobby grace period so delayed level updates can be sampled.");
-                return;
-            }
-            if (xpProgressMode == XpProgressMode::LegacyChat) {
-                xpLegacyFarmingRoundFailed =
-                    xpLegacyFarmingRoundFailed
-                    || (xpNoActiveFarmingImpostors
-                        && !xpRoundShieldFailureWaived);
-                if (xpLegacyFarmingRoundFailed) {
-                    for (const auto playerId : xpRoundImpostorIds) {
-                        xpFarmingCompletedPlayerIds.erase(playerId);
-                        xpFarmingRetryPlayerIds.insert(playerId);
-                        auto tracked = xpTrackedPlayers.find(playerId);
-                        if (tracked != xpTrackedPlayers.end()) {
-                            tracked->second.has_earned_xp = false;
-                            tracked->second.has_completed_objective = false;
-                        }
-                        if (xpDeferredFarmingRetryActive
-                            && xpDeferredFarmingRetryIds.contains(playerId)) {
-                            xpDeferredFarmingRetryIds.erase(playerId);
-                            xpDeferredFarmingRetryUsedIds.erase(playerId);
-                            xpLegacyFarmingFailureStreak[playerId] = 0;
-                            xpFarmingRetryPlayerIds.erase(playerId);
-                        }
-                        else {
-                            const int streak =
-                                xpLegacyFarmingFailureStreak[playerId] + 1;
-                            xpLegacyFarmingFailureStreak[playerId] = streak;
-                            if (streak >= 2) {
-                                xpDeferredFarmingRetryIds.insert(playerId);
-                                xpFarmingRetryPlayerIds.erase(playerId);
-                                xpLegacyFarmingFailureStreak[playerId] = 0;
-                                LogXpControllerEvent(std::format(
-                                    "PlayerId={} reached two consecutive farming failures; deferred to one final retry.",
-                                    playerId));
-                            }
-                        }
-                    }
-                    if (xpDeferredFarmingRetryActive
-                        && xpDeferredFarmingRetryIds.empty()) {
-                        xpDeferredFarmingRetryActive = false;
-                        LogXpControllerEvent(
-                            "Deferred retry failed; keeping the participants eligible for normal farming batches.");
-                    }
-                    xpRoundShieldFailure = false;
-                    xpNoActiveFarmingImpostors = false;
-                    LogXpControllerEvent(
-                        "Legacy farming round failed before 50%; keeping the batch eligible for retry.");
-                }
-                else {
-                    xpRoundShieldFailureWaived = false;
-                    EvaluateCompletedFarmingRound();
-                    if (xpDeferredFarmingRetryActive) {
-                        for (const auto playerId : xpRoundImpostorIds) {
-                            xpDeferredFarmingRetryIds.erase(playerId);
-                            xpDeferredFarmingRetryUsedIds.erase(playerId);
-                            xpLegacyFarmingFailureStreak[playerId] = 0;
-                            xpFarmingRetryPlayerIds.erase(playerId);
-                        }
-                        xpDeferredFarmingRetryActive =
-                            !xpDeferredFarmingRetryIds.empty();
-                        LogXpControllerEvent(
-                            "Deferred final farming retry succeeded; batch marked complete.");
-                    }
-                }
-                xpControllerStage = XpControllerStage::LobbyDelay;
-                xpControllerDeadline = std::chrono::steady_clock::now()
-                    + xpFarmingLobbyGraceDuration;
-                return;
-            }
-                if (xpFarmingConfirmationMode) {
+            if (xpFarmingConfirmationMode) {
                 xpFarmingConfirmationPending = true;
                 LogXpControllerEvent(
                     "Farming match returned to lobby; allowing the 20-second lobby grace period before requesting confirmations.");
-                xpControllerStage = XpControllerStage::LobbyDelay;
-                xpControllerDeadline = std::chrono::steady_clock::now()
-                    + xpFarmingLobbyGraceDuration;
-                return;
             }
-            LogXpControllerEvent("Lobby detected after farming match; starting 20s lobby delay.");
+            else {
+                LogXpControllerEvent(
+                    "Farming match returned to lobby; outcome-based completion will be evaluated after the lobby grace.");
+            }
         }
         xpControllerStage = XpControllerStage::LobbyDelay;
         xpControllerDeadline = std::chrono::steady_clock::now()
@@ -3228,45 +3115,10 @@ namespace PlayersTab {
         }
 
         if (xpControllerPhase == XpControllerPhase::FARMING_ROUND) {
-            if (xpProgressMode != XpProgressMode::LegacyChat
-                && !xpFarmingConfirmationPending) {
-                bool levelEvidenceAvailable = true;
-                for (const auto playerId : xpRoundImpostorIds) {
-                    const auto peak = xpRoundLevelPeaks.find(playerId);
-                    if (!xpRoundLevelBaselines.contains(playerId)
-                        || (peak == xpRoundLevelPeaks.end()
-                            && GetXpObservedLevel(playerId) == 0)) {
-                        levelEvidenceAvailable = false;
-                        break;
-                    }
-                }
-                if (xpProgressMode == XpProgressMode::LevelWithChatFallback
-                    && !levelEvidenceAvailable) {
-                    xpFarmingConfirmationPending = true;
-                    LogXpControllerEvent(
-                        "Farming level evidence remained unavailable after the lobby grace period; activating chat confirmation fallback.");
-                    BeginXpFarmingConfirmationWindow();
-                    return;
-                }
-                EvaluateXpLevelFarmingRound();
-                xpControllerPhase = XpControllerPhase::LOBBY_EVAL;
-                xpControllerStage = XpControllerStage::EvaluateLobby;
-                LogXpControllerEvent(std::format(
-                    "Level-mode farming evaluation completed after the lobby grace period: completedAssigned={}, assigned={}.",
-                    std::count_if(xpRoundImpostorIds.begin(), xpRoundImpostorIds.end(),
-                        [](Game::PlayerId playerId) {
-                            return xpFarmingCompletedPlayerIds.contains(playerId);
-                        }),
-                    xpRoundImpostorIds.size()));
-                return;
-            }
-            if (xpProgressMode == XpProgressMode::LegacyChat
-                && xpLegacyFarmingRoundFailed) {
-                xpLegacyFarmingRoundFailed = false;
-                xpControllerPhase = XpControllerPhase::LOBBY_EVAL;
-                xpControllerStage = XpControllerStage::EvaluateLobby;
+            if (xpRoundImpostorIds.empty()) {
                 LogXpControllerEvent(
-                    "Failed legacy farming round excluded the batch from completion.");
+                    "No farming round was assigned during this lobby wait; retrying team selection without evaluating or announcing a completed round.");
+                BeginXpFarmingRound();
                 return;
             }
             if (xpFarmingConfirmationMode) {
@@ -3483,7 +3335,6 @@ namespace PlayersTab {
         xpControllerSnapshot.roundShieldFailureWaived = xpRoundShieldFailureWaived;
         xpControllerSnapshot.roundStartedAt = xpRoundStartedAt;
         xpControllerSnapshot.drainFarmingMeUsedPlayerIds = xpDrainFarmingMeUsedPlayerIds;
-        xpControllerSnapshot.legacyFarmingRoundFailed = xpLegacyFarmingRoundFailed;
         xpControllerSnapshot.legacyFarmingFailureStreak = xpLegacyFarmingFailureStreak;
         xpControllerSnapshot.deferredFarmingRetryIds = xpDeferredFarmingRetryIds;
         xpControllerSnapshot.deferredFarmingRetryUsedIds = xpDeferredFarmingRetryUsedIds;
@@ -3557,8 +3408,6 @@ namespace PlayersTab {
         xpRoundStartedAt = xpControllerSnapshot.roundStartedAt;
         xpDrainFarmingMeUsedPlayerIds =
             xpControllerSnapshot.drainFarmingMeUsedPlayerIds;
-        xpLegacyFarmingRoundFailed =
-            xpControllerSnapshot.legacyFarmingRoundFailed;
         xpLegacyFarmingFailureStreak =
             xpControllerSnapshot.legacyFarmingFailureStreak;
         xpDeferredFarmingRetryIds =
@@ -4388,6 +4237,7 @@ namespace PlayersTab {
         xpRoundImpostorNames.clear();
         xpFarmingConfirmationResponses.clear();
         xpPendingChatMessages.clear();
+        xpFarmingSummarySentForLobby = false;
         xpRoundChatWait = std::chrono::milliseconds::zero();
         xpRoundChatMessageCount = 0;
         xpRoundChatPostDelaySeconds = 0;
@@ -4718,10 +4568,6 @@ namespace PlayersTab {
                     ForceEndXpMatch();
                     break;
                 }
-                if (xpProgressMode == XpProgressMode::LegacyChat
-                    && xpNoActiveFarmingImpostors) {
-                    xpLegacyFarmingRoundFailed = true;
-                }
                 LogXpControllerEvent(
                     xpNoActiveFarmingImpostors
                         ? "No active farming Impostors remain; force-ending round early."
@@ -4852,7 +4698,11 @@ namespace PlayersTab {
                 BeginXpRolloverRound();
             }
             else {
-                BroadcastXpControllerSummary();
+                const bool shouldAnnounceSummary = !xpFarmingSummarySentForLobby;
+                if (shouldAnnounceSummary) {
+                    BroadcastXpControllerSummary();
+                    xpFarmingSummarySentForLobby = true;
+                }
                 const auto connectedPlayers = GetConnectedXpPlayers();
                 const bool connectedParticipantNeedsFarming = std::any_of(
                     connectedPlayers.begin(), connectedPlayers.end(), [](PlayerControl* player) {
@@ -4865,8 +4715,14 @@ namespace PlayersTab {
                     });
                 if (connectedParticipantNeedsFarming) {
                     BeginXpFarmingRound();
+                    if (shouldAnnounceSummary) {
+                        SetXpControllerChatQueuePostDelay(xpFarmingAnnouncementDelay);
+                    }
                 }
                 else {
+                    if (shouldAnnounceSummary) {
+                        SetXpControllerChatQueuePostDelay(xpFarmingAnnouncementDelay);
+                    }
                     xpControllerStage = XpControllerStage::LobbyDelay;
                     xpControllerDeadline = now + xpFarmingLobbyGraceDuration;
                     LogXpControllerEvent(
@@ -4899,6 +4755,9 @@ namespace PlayersTab {
             return;
         }
 
+        if (xpControllerPhase == XpControllerPhase::FARMING_ROUND) {
+            xpFarmingSummarySentForLobby = false;
+        }
         ReconcileXpRoundRolesAtStart();
         const int matchDurationSeconds = xpControllerPhase == XpControllerPhase::FARMING_ROUND
             ? xpFarmingDurationSeconds : static_cast<int>(xpRolloverDuration.count());
