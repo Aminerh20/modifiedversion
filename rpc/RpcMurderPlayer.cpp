@@ -452,7 +452,45 @@ void RpcRevive::Process()
     else
         PlayerControl_RpcSetRole(Player, RoleTypes__Enum::Crewmate, true, NULL);
 }
+RpcNpiRevive::RpcNpiRevive(PlayerControl* Player)
+{
+    this->Player = Player;
+}
 
+void RpcNpiRevive::Process()
+{
+    if (!IsHost() || !IsInGame() || !PlayerSelection(Player).has_value()) return;
+
+    auto* client = *Game::pAmongUsClient;
+    if (client == nullptr || client->fields.PlayerPrefab == nullptr) return;
+
+    PlayerControl* fakePlayer = (PlayerControl*)Object_1_Instantiate(
+        (Object*)client->fields.PlayerPrefab, NULL);
+    if (fakePlayer == nullptr) return;
+
+    fakePlayer->fields.PlayerId = Player->fields.PlayerId;
+    fakePlayer->fields._.DespawnOnDestroy = false;
+
+    InnerNetClient_Spawn(
+        (InnerNetClient*)client,
+        (InnerNetObject*)fakePlayer,
+        client->fields._.ClientId,
+        SpawnFlags__Enum::None,
+        NULL);
+
+    PlayerControl_RpcSetRole(fakePlayer, RoleTypes__Enum::Crewmate, true, NULL);
+
+    if (fakePlayer->fields.MyPhysics != nullptr) {
+        InnerNetObject_Despawn((InnerNetObject*)fakePlayer->fields.MyPhysics, NULL);
+    }
+
+    PlayerControl_Revive(Player, NULL);
+    auto* data = GetPlayerData(Player);
+    if (data != nullptr) {
+        data->fields.RoleType = RoleTypes__Enum::Crewmate;
+        data->fields.IsDead = false;
+    }
+}
 RpcVent::RpcVent(PlayerControl* Player, int32_t ventId, bool exit)
 {
     this->Player = Player;

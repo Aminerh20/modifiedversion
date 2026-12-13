@@ -56,6 +56,13 @@ public:
 	virtual void Process() override;
 };
 
+class RpcNpiRevive : public RPCInterface {
+	PlayerControl* Player;
+public:
+	RpcNpiRevive(PlayerControl* Player);
+	virtual void Process() override;
+};
+
 class RpcVent : public RPCInterface {
 	PlayerControl* Player;
 	int32_t ventId;

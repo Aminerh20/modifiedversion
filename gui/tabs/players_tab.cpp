@@ -80,6 +80,10 @@ namespace PlayersTab {
         bool is_host = false;
         bool is_impostor = false;
         bool is_shielded = false;
+        bool npi_revival_attempted_this_round = false;
+        bool npi_revival_pending = false;
+        bool npi_revival_teleport_pending = false;
+        int npi_revival_pending_ticks = 0;
         bool needs_rejoin = false;
         bool has_farming_attempt = false;
         bool connected = false;
@@ -191,6 +195,7 @@ namespace PlayersTab {
     static bool xpDeferredFarmingRetryActive = false;
     static std::unordered_map<Game::PlayerId, int> xpRoundProtectedKillCounts;
     static std::unordered_map<Game::PlayerId, bool> xpPreFarmingMoveableState;
+    static std::unordered_map<Game::PlayerId, bool> xpPreFarmingNetTransformPausedState;
     static std::unordered_map<Game::PlayerId, Game::PlayerId> xpFarmingTargetAssignments;
     static std::unordered_map<Game::PlayerId, int> xpFarmingVentAssignments;
     static std::vector<int> xpFarmingVentIds;
@@ -198,6 +203,7 @@ namespace PlayersTab {
     static std::vector<SystemTypes__Enum> xpPreFarmingPinnedDoors;
     static bool xpPreFarmingDisableSabotages = false;
     static bool xpPreFarmingDisableMeetings = false;
+    static bool xpPreFarmingDisableVents = false;
     static bool xpFarmingControlsPrepared = false;
     static std::unordered_set<Game::PlayerId> xpRoundGhostedImpostorIds;
     static bool xpFarmingSafetyWarningsPending = false;
@@ -230,6 +236,11 @@ namespace PlayersTab {
     static bool xpFarmingConfirmationMode = true;
     static bool xpDrainUntilStopMode = true;
     static XpProgressMode xpProgressMode = XpProgressMode::LevelTracking;
+
+    static bool UsesXpFarmingChatConfirmation() {
+        return xpProgressMode == XpProgressMode::LevelWithChatFallback
+            && xpFarmingConfirmationMode;
+    }
     static std::unordered_map<Game::PlayerId, uint32_t> xpRoundLevelBaselines;
     static std::unordered_map<Game::PlayerId, uint32_t> xpRoundLevelPeaks;
     static bool xpRoundShieldFailure = false;
@@ -293,7 +304,14 @@ namespace PlayersTab {
     static int xpFinalRejoinWindowSeconds = 60;
     static int xpDrainRoundsCompleted = 0;
     static int xpDrainRoundsTarget = 0;
-    static constexpr auto xpRolloverDuration = std::chrono::seconds(35);
+    static constexpr auto xpRolloverDuration = std::chrono::seconds(30);
+
+    static int GetXpDrainRoundDurationSeconds() {
+        const int roundNumber = xpDrainRoundsCompleted + 1;
+        if (roundNumber <= 3) return 30;
+        return (std::min)(60, 30 + (roundNumber - 3) * 10);
+    }
+
     static constexpr auto transitionGraceDuration = std::chrono::seconds(10);
     static constexpr auto xpHostAuthorityGraceDuration = std::chrono::seconds(10);
     static constexpr auto xpStageTimeout = std::chrono::seconds(60);
@@ -1250,12 +1268,15 @@ namespace PlayersTab {
         const std::string drainStartMessage = xpDrainUntilStopMode
             ? "Auto-drain starting. Type STOP only when you are done."
             : std::format(
-                "Auto-drain starting: {} rounds, {}s between; each ends after 35s.",
+                "Auto-drain starting: {} rounds, {}s between; rounds start 30s, then rise to 60s.",
                 GetXpDrainRoundsTarget(), xpDrainBetweenRoundRejoinSeconds);
         estimate += GetXpChatWaitSeconds(
             CountXpControllerChatChunks(drainStartMessage), 0) * 2;
         estimate += xpDrainStartAnnouncementDelay.count();
-        estimate += static_cast<int64_t>(drainRounds) * xpRolloverDuration.count();
+        for (int roundIndex = 1; roundIndex <= drainRounds; ++roundIndex) {
+            if (roundIndex <= 3) estimate += 30;
+            else estimate += (std::min)(60, 30 + (roundIndex - 3) * 10);
+        }
         if (drainRounds > 1) {
             estimate += static_cast<int64_t>(drainRounds - 1) * xpDrainBetweenRoundRejoinSeconds;
             if (xpDrainFarmingPromptMode) {
@@ -1346,6 +1367,48 @@ namespace PlayersTab {
             if (!IsMatchCycleHost(player)) nonHostPlayers.push_back(player);
         }
 
+        if (unearnedOnly) {
+            size_t untrackedCount = 0;
+            size_t completedCount = 0;
+            size_t rejoinCount = 0;
+            size_t normalizationDeferredCount = 0;
+            size_t eligibleUnattemptedCount = 0;
+            size_t eligibleAttemptedCount = 0;
+            size_t deferredRetryCount = 0;
+            for (auto player : nonHostPlayers) {
+                const auto playerId = player->fields.PlayerId;
+                const auto tracked = xpTrackedPlayers.find(playerId);
+                if (tracked == xpTrackedPlayers.end()) {
+                    ++untrackedCount;
+                    continue;
+                }
+                if (xpFarmingCompletedPlayerIds.contains(playerId)
+                    || tracked->second.has_completed_objective) {
+                    ++completedCount;
+                }
+                else if (tracked->second.needs_rejoin) {
+                    ++rejoinCount;
+                }
+                else if (tracked->second.level_normalization_deferred) {
+                    ++normalizationDeferredCount;
+                }
+                else if (xpDeferredFarmingRetryIds.contains(playerId)) {
+                    ++deferredRetryCount;
+                }
+                else if (tracked->second.has_farming_attempt) {
+                    ++eligibleAttemptedCount;
+                }
+                else {
+                    ++eligibleUnattemptedCount;
+                }
+            }
+            LogXpControllerEvent(std::format(
+                "Farming candidate breakdown: connectedNonHost={}, attackerCap={}, eligibleUnattempted={}, eligiblePreviouslyAttempted={}, completed={}, needsRejoin={}, normalizationDeferred={}, deferredRetry={}, untracked={}.",
+                nonHostPlayers.size(), teamCap, eligibleUnattemptedCount,
+                eligibleAttemptedCount, completedCount, rejoinCount,
+                normalizationDeferredCount, deferredRetryCount, untrackedCount));
+        }
+
         const Game::PlayerId cursorBefore =
             xpHasFarmingRotationCursor ? xpFarmingRotationCursor
             : nonHostPlayers.empty() ? Game::PlayerId{} : nonHostPlayers.front()->fields.PlayerId;
@@ -1431,7 +1494,7 @@ namespace PlayersTab {
                 }
             };
 
-            if (xpFarmingConfirmationMode) {
+            if (UsesXpFarmingChatConfirmation()) {
                 addEligible(true);
                 addEligible(false);
             }
@@ -1515,7 +1578,7 @@ namespace PlayersTab {
         }
 
         if (unearnedOnly && impostors.empty()) {
-            if (!xpFarmingConfirmationMode) {
+            if (!UsesXpFarmingChatConfirmation()) {
                 for (auto player : players) {
                     if (IsMatchCycleHost(player)) continue;
                     auto it = xpTrackedPlayers.find(player->fields.PlayerId);
@@ -1596,6 +1659,10 @@ namespace PlayersTab {
             auto& tracked = xpTrackedPlayers[playerId];
             tracked.is_host = IsMatchCycleHost(player);
             tracked.is_impostor = std::find(impostors.begin(), impostors.end(), player) != impostors.end();
+            tracked.npi_revival_attempted_this_round = false;
+            tracked.npi_revival_pending = false;
+            tracked.npi_revival_teleport_pending = false;
+            tracked.npi_revival_pending_ticks = 0;
             auto data = GetPlayerData(player);
             if (!tracked.is_impostor && data != nullptr && !data->fields.IsDead) defenders.push_back(player);
         }
@@ -1679,6 +1746,8 @@ namespace PlayersTab {
         if (xpRoundStartedAt == std::chrono::steady_clock::time_point{}) return false;
         const int roundSeconds = xpControllerPhase == XpControllerPhase::FARMING_ROUND
             ? xpFarmingDurationSeconds
+            : xpControllerPhase == XpControllerPhase::ROLLOVER_LOOP
+            ? GetXpDrainRoundDurationSeconds()
             : static_cast<int>(xpRolloverDuration.count());
         const auto elapsed = std::chrono::steady_clock::now() - xpRoundStartedAt;
         return elapsed >= std::chrono::milliseconds(
@@ -1997,8 +2066,10 @@ namespace PlayersTab {
         xpFarmingControlsPrepared = true;
         xpPreFarmingDisableSabotages = State.DisableSabotages;
         xpPreFarmingDisableMeetings = State.DisableMeetings;
+        xpPreFarmingDisableVents = State.DisableVents;
         State.DisableSabotages = true;
         State.DisableMeetings = true;
+        State.DisableVents = true;
         xpPreFarmingPinnedDoors = State.pinnedDoors;
         xpPreFarmingDoorOpenState.clear();
         if (Game::pShipStatus != nullptr && *Game::pShipStatus != nullptr) {
@@ -2069,9 +2140,9 @@ namespace PlayersTab {
             State.rpcQueue.push(new RpcCloseDoorsOfType(roomId, !wasPinned));
         }
         LogXpControllerEvent(std::format(
-            "Prepared farming controls with Sicko's built-in teleport-to-vent path: distinctRoomVents={}, doorsPinned={}, sabotageDisabled={}, meetingsDisabled={}.",
+            "Prepared farming controls with Sicko's built-in teleport-to-vent path: distinctRoomVents={}, doorsPinned={}, sabotageDisabled={}, meetingsDisabled={}, ventAccessDisabled={}.",
             xpFarmingVentIds.size(), State.mapDoors.size(), State.DisableSabotages,
-            State.DisableMeetings));
+            State.DisableMeetings, State.DisableVents));
         if (xpFarmingVentIds.empty()) {
             LogXpControllerEvent(
                 "No usable vent destinations were found on this map; farming restrictions remain active, but placement is skipped.");
@@ -2161,13 +2232,26 @@ namespace PlayersTab {
 
             if (!xpPreFarmingMoveableState.contains(target->fields.PlayerId))
                 xpPreFarmingMoveableState[target->fields.PlayerId] = target->fields.moveable;
+            if (!xpPreFarmingNetTransformPausedState.contains(target->fields.PlayerId)
+                && target->fields.NetTransform != nullptr)
+                xpPreFarmingNetTransformPausedState[target->fields.PlayerId] =
+                    target->fields.NetTransform->fields.isPaused;
             target->fields.moveable = false;
+            if (target->fields.NetTransform != nullptr)
+                target->fields.NetTransform->fields.isPaused = true;
 
-            if (newVentAssignment || targetChanged) {
+            const auto revivedTarget = xpTrackedPlayers.find(target->fields.PlayerId);
+            const bool revivedTeleportPending = revivedTarget != xpTrackedPlayers.end()
+                && revivedTarget->second.npi_revival_teleport_pending;
+            if (newVentAssignment || targetChanged || revivedTeleportPending) {
                 State.rpcQueue.push(new RpcBootFromVent(impostor, ventId));
                 State.rpcQueue.push(new RpcBootFromVent(target, ventId));
+                if (revivedTarget != xpTrackedPlayers.end()) {
+                    revivedTarget->second.npi_revival_teleport_pending = false;
+                }
                 LogXpControllerEvent(std::format(
-                    "Used built-in Teleport to Vent for farming pair: impostorId={}, targetId={}, ventId={}.",
+                    "Used built-in Teleport to Vent for {}farming pair: impostorId={}, targetId={}, ventId={}.",
+                    revivedTeleportPending ? "revived " : "",
                     impostorId, target->fields.PlayerId, ventId));
             }
         }
@@ -2179,7 +2263,19 @@ namespace PlayersTab {
             }
             auto player = GetPlayerControlById(it->first);
             if (player != nullptr) player->fields.moveable = it->second;
+            if (player != nullptr && player->fields.NetTransform != nullptr
+                && xpPreFarmingNetTransformPausedState.contains(it->first))
+                player->fields.NetTransform->fields.isPaused =
+                    xpPreFarmingNetTransformPausedState[it->first];
             it = xpPreFarmingMoveableState.erase(it);
+        }
+        for (auto it = xpPreFarmingNetTransformPausedState.begin();
+            it != xpPreFarmingNetTransformPausedState.end();) {
+            if (assignedTargets.contains(it->first)) {
+                ++it;
+                continue;
+            }
+            it = xpPreFarmingNetTransformPausedState.erase(it);
         }
     }
 
@@ -2192,6 +2288,7 @@ namespace PlayersTab {
         else {
             State.DisableSabotages = true;
             State.DisableMeetings = true;
+            State.DisableVents = true;
             ReconcileXpFarmingPositions();
         }
     }
@@ -2199,11 +2296,17 @@ namespace PlayersTab {
     void EndXpFarmingRound() {
         const bool hadFarmingSetup = xpFarmingControlsPrepared
             || !xpPreFarmingMoveableState.empty()
+            || !xpPreFarmingNetTransformPausedState.empty()
             || !xpFarmingTargetAssignments.empty();
         if (!hadFarmingSetup) return;
         for (const auto& [playerId, moveable] : xpPreFarmingMoveableState) {
             auto player = GetPlayerControlById(playerId);
             if (player != nullptr) player->fields.moveable = moveable;
+        }
+        for (const auto& [playerId, wasPaused] : xpPreFarmingNetTransformPausedState) {
+            auto player = GetPlayerControlById(playerId);
+            if (player != nullptr && player->fields.NetTransform != nullptr)
+                player->fields.NetTransform->fields.isPaused = wasPaused;
         }
         State.pinnedDoors = xpPreFarmingPinnedDoors;
         if (IsInGame() && Game::pShipStatus != nullptr && *Game::pShipStatus != nullptr) {
@@ -2217,7 +2320,9 @@ namespace PlayersTab {
         }
         State.DisableSabotages = xpPreFarmingDisableSabotages;
         State.DisableMeetings = xpPreFarmingDisableMeetings;
+        State.DisableVents = xpPreFarmingDisableVents;
         xpPreFarmingMoveableState.clear();
+        xpPreFarmingNetTransformPausedState.clear();
         xpPreFarmingDoorOpenState.clear();
         xpPreFarmingPinnedDoors.clear();
         xpFarmingTargetAssignments.clear();
@@ -2255,8 +2360,34 @@ namespace PlayersTab {
             auto data = GetPlayerData(player);
             if (tracked == xpTrackedPlayers.end() || tracked->second.is_impostor
                 || tracked->second.demoted_to_ghost_this_round
-                || data == nullptr || data->fields.IsDead) continue;
-            eligibleDefenders.push_back(player);
+                || data == nullptr) continue;
+
+            if (tracked->second.npi_revival_pending) {
+                if (data->fields.IsDead) {
+                    ++tracked->second.npi_revival_pending_ticks;
+                    if (tracked->second.npi_revival_pending_ticks > 5) {
+                        tracked->second.npi_revival_pending = false;
+                    }
+                }
+                else {
+                    tracked->second.npi_revival_pending = false;
+                    tracked->second.npi_revival_teleport_pending = true;
+                }
+            }
+
+            if (data->fields.IsDead && tracked->second.is_shielded
+                && !tracked->second.npi_revival_attempted_this_round) {
+                tracked->second.npi_revival_attempted_this_round = true;
+                tracked->second.npi_revival_pending = true;
+                tracked->second.npi_revival_pending_ticks = 0;
+                State.rpcQueue.push(new RpcNpiRevive(player));
+                LogXpControllerEvent(std::format(
+                    "Reviving dead protected Crewmate through temporary NPI object: playerId={}, name='{}'.",
+                    player->fields.PlayerId, tracked->second.name));
+            }
+
+            if (!data->fields.IsDead || tracked->second.npi_revival_pending)
+                eligibleDefenders.push_back(player);
         }
         std::stable_sort(eligibleDefenders.begin(), eligibleDefenders.end(), [](PlayerControl* left, PlayerControl* right) {
             return !IsMatchCycleHost(left) && IsMatchCycleHost(right);
@@ -2588,7 +2719,7 @@ namespace PlayersTab {
                 xpFarmingAnnouncementDelay);
             xpFarmingCycleAnnouncementPending = false;
         }
-        else if (xpFarmingConfirmationMode) {
+        else if (UsesXpFarmingChatConfirmation()) {
             std::string nextBatchNames;
             for (const auto& name : xpRoundImpostorNames) {
                 if (!nextBatchNames.empty()) nextBatchNames += ", ";
@@ -3001,7 +3132,7 @@ namespace PlayersTab {
                     "Farming safety failure recorded; each assigned farmer will be evaluated individually by disconnect/early-ghost outcome. {}",
                     BuildXpControllerDiagnostics()));
             }
-            if (xpFarmingConfirmationMode) {
+            if (UsesXpFarmingChatConfirmation()) {
                 xpFarmingConfirmationPending = true;
                 LogXpControllerEvent(
                     "Farming match returned to lobby; allowing the 20-second lobby grace period before requesting confirmations.");
@@ -3121,7 +3252,7 @@ namespace PlayersTab {
                 BeginXpFarmingRound();
                 return;
             }
-            if (xpFarmingConfirmationMode) {
+            if (UsesXpFarmingChatConfirmation()) {
                 BeginXpFarmingConfirmationWindow();
                 return;
             }
@@ -3225,7 +3356,8 @@ namespace PlayersTab {
     }
 
     void SetXpFarmingConfirmationMode(bool enabled) {
-        xpFarmingConfirmationMode = enabled;
+        xpFarmingConfirmationMode = enabled
+            && xpProgressMode == XpProgressMode::LevelWithChatFallback;
     }
 
     bool GetXpAllowFourImpostors() {
@@ -3563,7 +3695,7 @@ namespace PlayersTab {
             : xpControllerPhase == XpControllerPhase::FARMING_ROUND
             ? xpFarmingDurationSeconds
             : xpControllerPhase == XpControllerPhase::ROLLOVER_LOOP
-            ? static_cast<int>(xpRolloverDuration.count())
+            ? GetXpDrainRoundDurationSeconds()
             : 0;
         const int64_t roundElapsedMs =
             xpRoundStartedAt == std::chrono::steady_clock::time_point{}
@@ -3590,7 +3722,7 @@ namespace PlayersTab {
             static_cast<int>(xpProgressMode),
             IsInLobby(), IsInGame(), State.InMeeting,
             xpFarmingDurationSeconds,
-            xpRolloverDuration.count(),
+            GetXpDrainRoundDurationSeconds(),
             roundDurationSeconds,
             xpDrainBetweenRoundRejoinSeconds,
             xpFarmingLobbyGraceDuration.count(),
@@ -3972,6 +4104,7 @@ namespace PlayersTab {
 
         if (xpControllerPhase == XpControllerPhase::FARMING_ROUND
             && IsInLobby()
+            && UsesXpFarmingChatConfirmation()
             && (command == "done" || command == "retry")) {
             const auto tracked = xpTrackedPlayers.find(playerId);
             const std::string playerName = tracked == xpTrackedPlayers.end()
@@ -4564,7 +4697,10 @@ namespace PlayersTab {
                         std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now() - xpRoundStartedAt).count(),
                         xpControllerPhase == XpControllerPhase::FARMING_ROUND
-                            ? xpFarmingDurationSeconds : static_cast<int>(xpRolloverDuration.count())));
+                            ? xpFarmingDurationSeconds
+                            : xpControllerPhase == XpControllerPhase::ROLLOVER_LOOP
+                            ? GetXpDrainRoundDurationSeconds()
+                            : static_cast<int>(xpRolloverDuration.count())));
                     ForceEndXpMatch();
                     break;
                 }
@@ -4669,7 +4805,7 @@ namespace PlayersTab {
                 }
                 else {
                     QueueXpControllerChat(std::format(
-                        "Auto-drain starting: {} rounds, {}s between; each ends after 35s.",
+                        "Auto-drain starting: {} rounds, {}s between; rounds start 30s, then rise to 60s.",
                         xpDrainRoundsTarget, xpDrainBetweenRoundRejoinSeconds),
                         xpDrainStartAnnouncementDelay);
                 }
@@ -4760,7 +4896,10 @@ namespace PlayersTab {
         }
         ReconcileXpRoundRolesAtStart();
         const int matchDurationSeconds = xpControllerPhase == XpControllerPhase::FARMING_ROUND
-            ? xpFarmingDurationSeconds : static_cast<int>(xpRolloverDuration.count());
+            ? xpFarmingDurationSeconds
+            : xpControllerPhase == XpControllerPhase::ROLLOVER_LOOP
+            ? GetXpDrainRoundDurationSeconds()
+            : static_cast<int>(xpRolloverDuration.count());
         const auto messageWait = xpControllerPhase == XpControllerPhase::ROLLOVER_LOOP
             ? std::chrono::milliseconds::zero() : xpRoundChatWait;
         const auto roundDuration = std::chrono::seconds(matchDurationSeconds) + messageWait;
@@ -6079,20 +6218,15 @@ namespace PlayersTab {
                         }
                     }
 
-                    /*if ((IsInGame() || IsInLobby()) && selectedPlayer.get_PlayerData()->fields.IsDead) {
-                        if (AnimatedButton("Revive"))
-                        {
-                            for (auto p : selectedPlayers) {
-                                if (!p.has_value()) continue;
-                                if (IsInGame()) {
-                                    State.rpcQueue.push(new RpcRevive(p.validate().get_PlayerControl()));
-                                }
-                                else if (IsInLobby()) {
-                                    State.lobbyRpcQueue.push(new RpcRevive(p.validate().get_PlayerControl()));
-                                }
-                            }
-                        }
-                    }*/
+                    if (selectedPlayers.size() == 1
+                        && IsHost()
+                        && IsInGame()
+                        && selectedPlayer.has_value()
+                        && selectedPlayer.get_PlayerData()->fields.IsDead
+                        && AnimatedButton("Revive Player")) {
+                        State.rpcQueue.push(new RpcNpiRevive(
+                            selectedPlayer.validate().get_PlayerControl()));
+                    }
                     if (selectedPlayers.size() == 1 && !selectedPlayer.is_LocalPlayer() && (IsInMultiplayerGame() || IsInLobby()) && State.AprilFoolsMode) {
                         if (State.ChatCooldown >= 3.5f) {
                             if (AnimatedButton("Mog Player [Sigma]")) {
