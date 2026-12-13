@@ -6225,7 +6225,7 @@ namespace PlayersTab {
                         && selectedPlayer.get_PlayerData()->fields.IsDead
                         && AnimatedButton("Revive Player")) {
                         State.rpcQueue.push(new RpcNpiRevive(
-                            selectedPlayer.validate().get_PlayerControl()));
+                            selectedPlayer.get_PlayerControl()));
                     }
                     if (selectedPlayers.size() == 1 && !selectedPlayer.is_LocalPlayer() && (IsInMultiplayerGame() || IsInLobby()) && State.AprilFoolsMode) {
                         if (State.ChatCooldown >= 3.5f) {
