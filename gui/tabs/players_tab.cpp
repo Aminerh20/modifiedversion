@@ -271,6 +271,7 @@ namespace PlayersTab {
     static bool xpLevelNormalizationRoundStarted = false;
     static bool xpLevelNormalizationRoundActive = false;
     static bool xpLevelNormalizationRepeatPending = false;
+    static bool xpLevelResetAnnouncementPending = false;
     static bool xpFarmingConfirmationPending = false;
     static bool xpDrainStopRequested = false;
     static size_t xpDrainStopEligibleCount = 0;
@@ -1093,6 +1094,7 @@ namespace PlayersTab {
         xpLevelNormalizationRoundStarted = false;
         xpLevelNormalizationRoundActive = false;
         xpLevelNormalizationRepeatPending = false;
+        xpLevelResetAnnouncementPending = false;
         xpRoundImpostorIds.clear();
         xpRoundImpostorNames.clear();
         xpFarmingConfirmationResponses.clear();
@@ -2584,12 +2586,30 @@ namespace PlayersTab {
             return;
         }
 
+        if (!xpLevelResetAnnouncementPending) {
+            xpLevelResetAnnouncementPending = true;
+            QueueXpControllerChat(
+                "Fast reset round: all player levels will be reset to 1 so the bot can track farming correctly and detect patched levels.",
+                std::chrono::seconds(15));
+            xpControllerStage = XpControllerStage::LobbyDelay;
+            xpControllerDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(15);
+            LogXpControllerEvent(
+                "Queued the fast reset round announcement; waiting 15 seconds before starting normalization.");
+            return;
+        }
+        if (!xpPendingChatMessages.empty()
+            || std::chrono::steady_clock::now() < xpPostChatDeadline) {
+            xpControllerStage = XpControllerStage::LobbyDelay;
+            xpControllerDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(1);
+            return;
+        }
+
+        xpLevelResetAnnouncementPending = false;
         xpLevelNormalizationRoundStarted = true;
         xpLevelNormalizationRoundActive = true;
         xpRoundStartedAt = {};
-        QueueXpControllerChat(
-            "Fast reset round: all player levels will be reset to 1 so the bot can track farming correctly and detect patched levels.",
-            std::chrono::seconds(15));
         xpRoundLevelBaselines.clear();
         xpRoundLevelPeaks.clear();
         xpRoundProtectedKillCounts.clear();
@@ -3247,6 +3267,7 @@ namespace PlayersTab {
         xpRoundImpostorIds.clear();
         xpRoundImpostorNames.clear();
         xpFarmingRetryPlayerIds.clear();
+        xpLevelResetAnnouncementPending = false;
         xpDrainRoundsCompleted = 0;
         xpDrainRoundsTarget = 0;
         LogXpControllerEvent(std::format(
@@ -4489,6 +4510,7 @@ namespace PlayersTab {
         xpLevelNormalizationRoundStarted = false;
         xpLevelNormalizationRoundActive = false;
         xpLevelNormalizationRepeatPending = false;
+        xpLevelResetAnnouncementPending = false;
         xpFarmingCycleAnnouncementPending = true;
         State.ForceEndAfterStartTriggered = false;
         for (auto player : GetConnectedXpPlayers()) {
