@@ -49,7 +49,7 @@ namespace PlayersTab {
         std::chrono::steady_clock::now();
     static constexpr auto shieldBreakCountSaveInterval = std::chrono::seconds(5);
     static constexpr int matchCycleProtectionIntervalMs = 70;
-    static constexpr int matchCycleFourImpostorIntervalMs = 90;
+    static constexpr int matchCycleFourImpostorIntervalMs = 110;
     static bool killToggleUiEnabled = false;
     static int killIntervalMs = 500;
     static std::chrono::steady_clock::time_point lastKillTime = std::chrono::steady_clock::now();
@@ -189,6 +189,7 @@ namespace PlayersTab {
     static std::unordered_map<Game::PlayerId, bool> xpFarmingConfirmationResponses;
     static std::unordered_set<Game::PlayerId> xpFarmingCompletedPlayerIds;
     static std::unordered_set<Game::PlayerId> xpFarmingRetryPlayerIds;
+    static std::unordered_set<Game::PlayerId> xpSkippedDisconnectedPlayerIds;
     static std::unordered_map<Game::PlayerId, int> xpLegacyFarmingFailureStreak;
     static std::unordered_set<Game::PlayerId> xpDeferredFarmingRetryIds;
     static std::unordered_set<Game::PlayerId> xpDeferredFarmingRetryUsedIds;
@@ -308,8 +309,7 @@ namespace PlayersTab {
 
     static int GetXpDrainRoundDurationSeconds() {
         const int roundNumber = xpDrainRoundsCompleted + 1;
-        if (roundNumber <= 3) return 30;
-        return (std::min)(60, 30 + (roundNumber - 3) * 10);
+        return roundNumber <= 3 ? 30 : 60;
     }
 
     static constexpr auto transitionGraceDuration = std::chrono::seconds(10);
@@ -729,6 +729,7 @@ namespace PlayersTab {
 
         MigrateXpPlayerSetKey(xpFarmingCompletedPlayerIds, oldPlayerId, newPlayerId);
         MigrateXpPlayerSetKey(xpFarmingRetryPlayerIds, oldPlayerId, newPlayerId);
+        MigrateXpPlayerSetKey(xpSkippedDisconnectedPlayerIds, oldPlayerId, newPlayerId);
         MigrateXpPlayerSetKey(xpDeferredFarmingRetryIds, oldPlayerId, newPlayerId);
         MigrateXpPlayerSetKey(xpDeferredFarmingRetryUsedIds, oldPlayerId, newPlayerId);
         MigrateXpPlayerSetKey(xpRoundGhostedImpostorIds, oldPlayerId, newPlayerId);
@@ -885,16 +886,30 @@ namespace PlayersTab {
 
             auto& tracked = it->second;
             tracked.was_impostor_this_round = true;
-            if (!tracked.connected
+            if (xpSkippedDisconnectedPlayerIds.contains(playerId)
                 || tracked.disconnected_during_farming_round
-                || xpRoundGhostedBeforeFiftyPercentIds.contains(playerId)) {
+                || !tracked.connected) {
+                tracked.farmed_this_round = false;
+                if (!tracked.has_completed_objective
+                    && !xpFarmingCompletedPlayerIds.contains(playerId)) {
+                    tracked.has_earned_xp = false;
+                    tracked.has_completed_objective = false;
+                }
+                xpFarmingRetryPlayerIds.erase(playerId);
+                xpDeferredFarmingRetryIds.erase(playerId);
+                LogXpControllerEvent(std::format(
+                    "Farming participant skipped after disconnect: player='{}' id={}.",
+                    tracked.name, playerId));
+                continue;
+            }
+            if (xpRoundGhostedBeforeFiftyPercentIds.contains(playerId)) {
                 tracked.farmed_this_round = false;
                 tracked.has_earned_xp = false;
                 tracked.has_completed_objective = false;
                 xpFarmingCompletedPlayerIds.erase(playerId);
                 xpFarmingRetryPlayerIds.insert(playerId);
                 LogXpControllerEvent(std::format(
-                    "Farming retry: player='{}' id={} disconnected during the round or was ghosted before 50%.",
+                    "Farming retry: player='{}' id={} was ghosted before 50%.",
                     tracked.name, playerId));
                 continue;
             }
@@ -1083,6 +1098,7 @@ namespace PlayersTab {
         xpFarmingConfirmationResponses.clear();
         xpFarmingCompletedPlayerIds.clear();
         xpFarmingRetryPlayerIds.clear();
+        xpSkippedDisconnectedPlayerIds.clear();
         xpDrainStopRequested = false;
         xpDrainRejoinGracePending = false;
         xpDrainRejoinNoticePendingStart = false;
@@ -1268,14 +1284,13 @@ namespace PlayersTab {
         const std::string drainStartMessage = xpDrainUntilStopMode
             ? "Auto-drain starting. Type STOP only when you are done."
             : std::format(
-                "Auto-drain starting: {} rounds, {}s between; rounds start 30s, then rise to 60s.",
+                "Auto-drain starting: {} rounds, {}s between; first 3 rounds are 30s, then 60s.",
                 GetXpDrainRoundsTarget(), xpDrainBetweenRoundRejoinSeconds);
         estimate += GetXpChatWaitSeconds(
             CountXpControllerChatChunks(drainStartMessage), 0) * 2;
         estimate += xpDrainStartAnnouncementDelay.count();
         for (int roundIndex = 1; roundIndex <= drainRounds; ++roundIndex) {
-            if (roundIndex <= 3) estimate += 30;
-            else estimate += (std::min)(60, 30 + (roundIndex - 3) * 10);
+            estimate += roundIndex <= 3 ? 30 : 60;
         }
         if (drainRounds > 1) {
             estimate += static_cast<int64_t>(drainRounds - 1) * xpDrainBetweenRoundRejoinSeconds;
@@ -1434,6 +1449,7 @@ namespace PlayersTab {
                 auto player = nonHostPlayers[index];
                 auto it = xpTrackedPlayers.find(player->fields.PlayerId);
                 if (it == xpTrackedPlayers.end()
+                    || xpSkippedDisconnectedPlayerIds.contains(player->fields.PlayerId)
                     || (unearnedOnly && it->second.needs_rejoin)
                     || (unearnedOnly && it->second.level_normalization_deferred)
                     || (unearnedOnly && (xpFarmingCompletedPlayerIds.contains(player->fields.PlayerId)
@@ -1458,7 +1474,9 @@ namespace PlayersTab {
                     continue;
                 }
                 const auto tracked = xpTrackedPlayers.find(playerId);
-                if (tracked == xpTrackedPlayers.end() || tracked->second.needs_rejoin
+                if (tracked == xpTrackedPlayers.end()
+                    || xpSkippedDisconnectedPlayerIds.contains(playerId)
+                    || tracked->second.needs_rejoin
                     || tracked->second.level_normalization_deferred) {
                     continue;
                 }
@@ -1483,6 +1501,7 @@ namespace PlayersTab {
                     const auto playerId = player->fields.PlayerId;
                     auto it = xpTrackedPlayers.find(playerId);
                     if (it == xpTrackedPlayers.end()
+                        || xpSkippedDisconnectedPlayerIds.contains(playerId)
                         || xpFarmingCompletedPlayerIds.contains(playerId)
                         || it->second.has_completed_objective
                         || it->second.needs_rejoin
@@ -1515,11 +1534,11 @@ namespace PlayersTab {
                     });
                 if (tracked == xpTrackedPlayers.end()
                     || alreadySelected
+                    || xpSkippedDisconnectedPlayerIds.contains(playerId)
                     || xpFarmingCompletedPlayerIds.contains(playerId)
                     || tracked->second.has_completed_objective
                     || tracked->second.needs_rejoin
-                    || tracked->second.level_normalization_deferred
-                    || xpDeferredFarmingRetryIds.contains(playerId)) continue;
+                    || tracked->second.level_normalization_deferred) continue;
                 impostors.push_back(player);
                 lastSelectedIndex = index;
             }
@@ -1553,6 +1572,7 @@ namespace PlayersTab {
             for (auto player : nonHostPlayers) {
                 if (impostors.size() >= static_cast<size_t>((std::max)(teamCap, 0))) break;
                 const auto playerId = player->fields.PlayerId;
+                if (xpSkippedDisconnectedPlayerIds.contains(playerId)) continue;
                 if (!xpDeferredFarmingRetryIds.contains(playerId)) continue;
                 if (xpDeferredFarmingRetryUsedIds.contains(playerId)) continue;
                 if (xpFarmingCompletedPlayerIds.contains(playerId)) continue;
@@ -1605,6 +1625,12 @@ namespace PlayersTab {
         for (auto player : impostors) {
             xpTrackedPlayers[player->fields.PlayerId].has_farming_attempt = true;
         }
+        LogXpControllerEvent(std::format(
+            "Farming batch fill invariant: connectedNonHost={}, teamCap={}, eligibleAssigned={}, underfilled={}.",
+            participantCount,
+            teamCap,
+            impostors.size(),
+            impostors.size() < static_cast<size_t>((std::max)(teamCap, 0))));
         xpRoundImpostorIds.clear();
         xpRoundImpostorIds.reserve(impostors.size());
         xpRoundImpostorNames.clear();
@@ -1764,7 +1790,8 @@ namespace PlayersTab {
         std::vector<Game::PlayerId> captureIds;
         for (const auto& [playerId, tracked] : xpTrackedPlayers) {
             if (!tracked.is_host && tracked.connected && tracked.drain_eligible
-                && !tracked.drain_plateaued)
+                && !tracked.drain_plateaued
+                && !xpSkippedDisconnectedPlayerIds.contains(playerId))
                 captureIds.push_back(playerId);
         }
 
@@ -1782,7 +1809,8 @@ namespace PlayersTab {
         size_t unknownCount = 0;
         std::vector<std::string> leveledPlayers;
         for (const auto& [playerId, tracked] : xpTrackedPlayers) {
-            if (tracked.is_host || !tracked.drain_eligible || tracked.drain_plateaued) continue;
+            if (tracked.is_host || !tracked.drain_eligible || tracked.drain_plateaued
+                || xpSkippedDisconnectedPlayerIds.contains(playerId)) continue;
             const auto baseline = xpRoundLevelBaselines.find(playerId);
             if (!tracked.connected
                 || tracked.disconnected_during_drain_round
@@ -1999,8 +2027,18 @@ namespace PlayersTab {
                 || xpControllerStage == XpControllerStage::AwaitingLobby
                 || xpControllerStage == XpControllerStage::LobbyDelay)) {
             tracked->second.disconnected_during_drain_round = true;
+            tracked->second.drain_eligible = false;
+            tracked->second.needs_rejoin = false;
+            xpSkippedDisconnectedPlayerIds.insert(playerId);
+            xpFarmingRetryPlayerIds.erase(playerId);
+            xpDeferredFarmingRetryIds.erase(playerId);
+            xpDeferredFarmingRetryUsedIds.erase(playerId);
+            QueueXpControllerChat(std::format(
+                "{} disconnected during a drain round and lost that turn; skipped for the rest of this cycle.",
+                XpControllerChatName(tracked->second.name)),
+                std::chrono::seconds(5));
             LogXpControllerEvent(std::format(
-                "Drain level sample marked unknown because participant disconnected during the round/lobby sample window: playerId={}, name='{}'.",
+                "Participant disconnected during a drain round; skipped for the remainder of this cycle: playerId={}, name='{}'.",
                 playerId, tracked->second.name));
         }
         const bool farmingMatchInProgress =
@@ -2013,12 +2051,33 @@ namespace PlayersTab {
                 == xpRoundImpostorIds.end()) return;
 
         tracked->second.disconnected_during_farming_round = true;
-        tracked->second.has_earned_xp = false;
-        tracked->second.has_completed_objective = false;
-        xpFarmingCompletedPlayerIds.erase(playerId);
-        xpFarmingRetryPlayerIds.insert(playerId);
+        tracked->second.needs_rejoin = false;
+        xpSkippedDisconnectedPlayerIds.insert(playerId);
+        xpFarmingRetryPlayerIds.erase(playerId);
+        xpDeferredFarmingRetryIds.erase(playerId);
+        xpDeferredFarmingRetryUsedIds.erase(playerId);
+        const bool alreadyCreditedBeforeRound =
+            tracked->second.has_completed_objective
+            || xpFarmingCompletedPlayerIds.contains(playerId);
+        if (!alreadyCreditedBeforeRound) {
+            tracked->second.has_earned_xp = false;
+            tracked->second.has_completed_objective = false;
+            xpFarmingCompletedPlayerIds.erase(playerId);
+        }
+        else {
+            tracked->second.has_completed_objective = true;
+            tracked->second.has_earned_xp = true;
+            xpFarmingCompletedPlayerIds.insert(playerId);
+            LogXpControllerEvent(std::format(
+                "Preserved prior normal-farming credit after repeat assignment disconnect: playerId={}, name='{}'.",
+                playerId, tracked->second.name));
+        }
+        QueueXpControllerChat(std::format(
+            "{} disconnected during a farming round and lost that turn; skipped for the rest of this cycle.",
+            XpControllerChatName(tracked->second.name)),
+            std::chrono::seconds(5));
         LogXpControllerEvent(std::format(
-            "Assigned farming participant disconnected during the active match/transition; completion revoked pending a later successful batch: playerId={}, name='{}'.",
+            "Assigned farming participant disconnected during the active match/transition; skipped for the remainder of this cycle: playerId={}, name='{}'.",
             playerId, tracked->second.name));
     }
 
@@ -2528,6 +2587,9 @@ namespace PlayersTab {
         xpLevelNormalizationRoundStarted = true;
         xpLevelNormalizationRoundActive = true;
         xpRoundStartedAt = {};
+        QueueXpControllerChat(
+            "Fast reset round: all player levels will be reset to 1 so the bot can track farming correctly and detect patched levels.",
+            std::chrono::seconds(15));
         xpRoundLevelBaselines.clear();
         xpRoundLevelPeaks.clear();
         xpRoundProtectedKillCounts.clear();
@@ -2937,9 +2999,12 @@ namespace PlayersTab {
             const auto response = xpFarmingConfirmationResponses.find(playerId);
             auto tracked = xpTrackedPlayers.find(playerId);
             if (tracked == xpTrackedPlayers.end() || tracked->second.is_host) continue;
+            const bool skippedForDisconnect =
+                xpSkippedDisconnectedPlayerIds.contains(playerId)
+                || tracked->second.disconnected_during_farming_round;
             const bool participantAvailable = tracked->second.connected
                 && !tracked->second.disconnected_during_farming_round;
-            const bool completed = participantAvailable
+            const bool completed = !skippedForDisconnect && participantAvailable
                 && !xpRoundGhostedBeforeFiftyPercentIds.contains(playerId)
                 && (response == xpFarmingConfirmationResponses.end()
                     ? true
@@ -2951,20 +3016,28 @@ namespace PlayersTab {
                 ? xpRoundImpostorNames[assignedIndex]
                 : std::format("Player {}", playerId);
             if (resultSummary != "FARMING RESULT: ") resultSummary += ", ";
-            const std::string result = xpRoundGhostedBeforeFiftyPercentIds.contains(playerId)
-                ? "RETRY"
-                : (!participantAvailable
+            const std::string result = skippedForDisconnect
+                ? "SKIPPED"
+                : (xpRoundGhostedBeforeFiftyPercentIds.contains(playerId)
                     ? "RETRY"
-                : (response == xpFarmingConfirmationResponses.end()
-                    ? "DONE (no reply)"
-                    : (completed ? "DONE" : "RETRY")));
+                    : (!participantAvailable
+                        ? "RETRY"
+                        : (response == xpFarmingConfirmationResponses.end()
+                            ? "DONE (no reply)"
+                            : (completed ? "DONE" : "RETRY"))));
             resultSummary += std::format("{} {}", name, result);
-            tracked->second.has_earned_xp = completed;
-            tracked->second.has_completed_objective = completed;
-            if (completed) xpFarmingCompletedPlayerIds.insert(playerId);
-            else xpFarmingCompletedPlayerIds.erase(playerId);
-            if (completed) xpFarmingRetryPlayerIds.erase(playerId);
-            else xpFarmingRetryPlayerIds.insert(playerId);
+            if (skippedForDisconnect) {
+                xpFarmingRetryPlayerIds.erase(playerId);
+                xpDeferredFarmingRetryIds.erase(playerId);
+            }
+            else {
+                tracked->second.has_earned_xp = completed;
+                tracked->second.has_completed_objective = completed;
+                if (completed) xpFarmingCompletedPlayerIds.insert(playerId);
+                else xpFarmingCompletedPlayerIds.erase(playerId);
+                if (completed) xpFarmingRetryPlayerIds.erase(playerId);
+                else xpFarmingRetryPlayerIds.insert(playerId);
+            }
             if (completed) ++completedCount;
         }
         QueueXpControllerChat(resultSummary + ".");
@@ -3170,6 +3243,7 @@ namespace PlayersTab {
             tracked.level_patch_rejoin_required = false;
         }
         xpFarmingCompletedPlayerIds.clear();
+        xpSkippedDisconnectedPlayerIds.clear();
         xpRoundImpostorIds.clear();
         xpRoundImpostorNames.clear();
         xpFarmingRetryPlayerIds.clear();
@@ -4361,6 +4435,7 @@ namespace PlayersTab {
         xpTrackedPlayers.clear();
         xpFarmingCompletedPlayerIds.clear();
         xpFarmingRetryPlayerIds.clear();
+        xpSkippedDisconnectedPlayerIds.clear();
         xpDrainFarmingMeUsedPlayerIds.clear();
         xpRoundImpostorIds.clear();
         xpLegacyFarmingFailureStreak.clear();
@@ -4805,7 +4880,7 @@ namespace PlayersTab {
                 }
                 else {
                     QueueXpControllerChat(std::format(
-                        "Auto-drain starting: {} rounds, {}s between; rounds start 30s, then rise to 60s.",
+                        "Auto-drain starting: {} rounds, {}s between; first 3 rounds are 30s, then 60s.",
                         xpDrainRoundsTarget, xpDrainBetweenRoundRejoinSeconds),
                         xpDrainStartAnnouncementDelay);
                 }
