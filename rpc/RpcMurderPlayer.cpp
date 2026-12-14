@@ -471,10 +471,6 @@ void RpcNpiRevive::Process()
 
     fakePlayer->fields.PlayerId = Player->fields.PlayerId;
     fakePlayer->fields._.DespawnOnDestroy = false;
-    PlayersTab::RecordXpReviveLifecycleEvent(Player, "fake_created", std::format(
-        "fake_player_id={} fake_net_id={} fake_owner_id={} target_player_id={}",
-        fakePlayer->fields.PlayerId, fakePlayer->fields._.NetId,
-        fakePlayer->fields._.OwnerId, Player->fields.PlayerId));
 
     InnerNetClient_Spawn(
         (InnerNetClient*)client,
@@ -482,6 +478,10 @@ void RpcNpiRevive::Process()
         client->fields._.ClientId,
         SpawnFlags__Enum::None,
         NULL);
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "fake_created", std::format(
+        "fake_player_id={} fake_net_id={} fake_owner_id={} target_player_id={}",
+        fakePlayer->fields.PlayerId, fakePlayer->fields._.NetId,
+        fakePlayer->fields._.OwnerId, Player->fields.PlayerId));
 
     auto* roleWriter = InnerNetClient_StartRpcImmediately(
         (InnerNetClient*)client,
@@ -497,7 +497,7 @@ void RpcNpiRevive::Process()
         "fake_net_id={} role=crewmate can_override=true", fakePlayer->fields._.NetId));
 
     if (fakePlayer->fields.MyPhysics != nullptr) {
-        const uint8_t despawnFlag = 4;
+        const uint8_t despawnFlag = 3;
         auto* despawnWriter = MessageWriter_Get(SendOption__Enum::Reliable, NULL);
         MessageWriter_StartMessage(despawnWriter, 5, NULL);
         MessageWriter_WriteInt32(despawnWriter, client->fields._.GameId, NULL);
@@ -520,8 +520,21 @@ void RpcNpiRevive::Process()
     if (data != nullptr) {
         data->fields.RoleType = RoleTypes__Enum::Crewmate;
         data->fields.IsDead = false;
+
+        auto* dataWriter = MessageWriter_Get(SendOption__Enum::Reliable, NULL);
+        MessageWriter_StartMessage(dataWriter, 5, NULL);
+        MessageWriter_WriteInt32(dataWriter, client->fields._.GameId, NULL);
+        MessageWriter_StartMessage(dataWriter, 1, NULL);
+        MessageWriter_WritePacked(dataWriter, data->fields._.NetId, NULL);
+        NetworkedPlayerInfo_Serialize(data, dataWriter, false, NULL);
+        MessageWriter_EndMessage(dataWriter, NULL);
+        MessageWriter_EndMessage(dataWriter, NULL);
+        InnerNetClient_SendOrDisconnect((InnerNetClient*)client, dataWriter, NULL);
+        MessageWriter_Recycle(dataWriter, NULL);
+        PlayersTab::RecordXpReviveLifecycleEvent(Player, "alive_dataflag_sent", std::format(
+            "networked_player_info_net_id={} is_dead=false role=crewmate", data->fields._.NetId));
     }
-    PlayersTab::RecordXpReviveLifecycleEvent(Player, "after_real_revive", "Real target revive and local state cleanup complete");
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "after_real_revive", "Real target revive, NetworkedPlayerInfo alive DataFlag, and local state cleanup complete");
 }
 RpcVent::RpcVent(PlayerControl* Player, int32_t ventId, bool exit)
 {

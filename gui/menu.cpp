@@ -400,14 +400,22 @@ namespace Menu {
 			const ImVec2 windowSize = ImGui::GetWindowSize();
 			ImDrawList* backgroundDrawList = ImGui::GetWindowDrawList();
 			backgroundDrawList->PushClipRect(windowPos, windowPos + windowSize, true);
-			const float pulseAlpha = (0.018f + pulse * 0.018f) * State.MenuThemeColor.w;
+			const float pulseAlpha = (0.055f + pulse * 0.075f) * State.MenuThemeColor.w;
 			const float bandWidth = windowSize.x * (0.18f + pulse * 0.08f);
 			const float bandOffset = windowSize.x * (0.12f + pulse * 0.62f);
 			const ImU32 pulseColor = ImGui::GetColorU32(ImVec4(titleCol.x, titleCol.y, titleCol.z, pulseAlpha));
-			backgroundDrawList->AddRectFilled(
-				ImVec2(windowPos.x + bandOffset - bandWidth, windowPos.y),
-				ImVec2(windowPos.x + bandOffset + bandWidth, windowPos.y + windowSize.y),
-				pulseColor);
+			const ImVec2 bandMin(windowPos.x + bandOffset - bandWidth, windowPos.y);
+			const ImVec2 bandMax(windowPos.x + bandOffset + bandWidth, windowPos.y + windowSize.y);
+			backgroundDrawList->AddRectFilled(bandMin, bandMax, pulseColor, 12.f * State.dpiScale);
+			for (int glow = 1; glow <= 3; ++glow) {
+				const float glowScale = 1.f + glow * 0.35f;
+				const float glowAlpha = pulseAlpha * (0.22f / glow);
+				backgroundDrawList->AddRectFilled(
+					ImVec2(windowPos.x + bandOffset - bandWidth * glowScale, windowPos.y),
+				ImVec2(windowPos.x + bandOffset + bandWidth * glowScale, windowPos.y + windowSize.y),
+					ImGui::GetColorU32(ImVec4(titleCol.x, titleCol.y, titleCol.z, glowAlpha)),
+					12.f * State.dpiScale);
+			}
 			backgroundDrawList->PopClipRect();
 
 			ImGui::TextColored(titleCol, modText.c_str());
