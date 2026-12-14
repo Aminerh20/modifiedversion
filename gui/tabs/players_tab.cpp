@@ -346,6 +346,29 @@ namespace PlayersTab {
         return static_cast<int>((std::min)(balancedTeamSize, maxImpostors));
     }
 
+    static size_t CountXpUnfinishedParticipants() {
+        size_t count = 0;
+        for (const auto& [playerId, tracked] : xpTrackedPlayers) {
+            if (tracked.is_host || !tracked.connected
+                || tracked.needs_rejoin
+                || tracked.level_normalization_deferred
+                || xpSkippedDisconnectedPlayerIds.contains(playerId)
+                || xpFarmingCompletedPlayerIds.contains(playerId)
+                || tracked.has_completed_objective) continue;
+            ++count;
+        }
+        return count;
+    }
+
+    static int GetXpFarmingTeamCap() {
+        const size_t unfinishedCount = CountXpUnfinishedParticipants();
+        const size_t totalNonHostCount = GetConnectedNonHostCount();
+        if (unfinishedCount == 0 || totalNonHostCount == 0) return 0;
+        const int unfinishedCap = GetMatchCycleTeamCap(unfinishedCount);
+        const int lobbyBalanceCap = GetMatchCycleTeamCap(totalNonHostCount);
+        return (std::min)(unfinishedCap, lobbyBalanceCap);
+    }
+
     static bool IsXpRoundAssignedImpostor(Game::PlayerId playerId) {
         const auto tracked = xpTrackedPlayers.find(playerId);
         return std::find(xpRoundImpostorIds.begin(), xpRoundImpostorIds.end(), playerId)
@@ -1217,8 +1240,6 @@ namespace PlayersTab {
         }
         if (participants.empty()) return 0;
 
-        const size_t teamCap = static_cast<size_t>((std::max)(
-            GetMatchCycleTeamCap(participants.size()), 1));
         const size_t drainRounds = static_cast<size_t>((std::max)(GetXpDrainRoundsTarget(), 0));
         std::vector<bool> completed(participants.size(), false);
         for (const auto playerId : xpRoundImpostorIds) {
@@ -1263,6 +1284,12 @@ namespace PlayersTab {
         if (farmedCount < participants.size()) addRecapEstimate();
 
         while (farmedCount < participants.size()) {
+            const size_t unfinishedCount = participants.size() - farmedCount;
+            const size_t lobbyBalanceCap = static_cast<size_t>((std::max)(
+                GetMatchCycleTeamCap(participants.size()), 1));
+            const size_t unfinishedCap = static_cast<size_t>((std::max)(
+                GetMatchCycleTeamCap(unfinishedCount), 1));
+            const size_t teamCap = (std::min)(unfinishedCap, lobbyBalanceCap);
             std::vector<size_t> selected;
             size_t lastSelected = cursor;
             for (size_t offset = 0; offset < participants.size() && selected.size() < teamCap; ++offset) {
@@ -1341,7 +1368,9 @@ namespace PlayersTab {
     static bool ConfigureMatchCycleTeams(bool unearnedOnly) {
         const auto players = GetConnectedXpPlayers();
         const size_t participantCount = GetConnectedNonHostCount();
-        const int teamCap = GetMatchCycleTeamCap(participantCount);
+        const int teamCap = unearnedOnly
+            ? GetXpFarmingTeamCap()
+            : GetMatchCycleTeamCap(participantCount);
         if (participantCount == 0 || players.empty()) {
             LogXpControllerEvent(std::format(
                 "Team setup deferred: connectedPlayers={}, connectedNonHost={}, phase={}, stage={}.",
@@ -2414,7 +2443,9 @@ namespace PlayersTab {
         }
 
         const auto connectedPlayers = GetConnectedXpPlayers();
-        const int teamCap = GetMatchCycleTeamCap(GetConnectedNonHostCount());
+        const int teamCap = xpControllerPhase == XpControllerPhase::FARMING_ROUND
+            ? GetXpFarmingTeamCap()
+            : GetMatchCycleTeamCap(GetConnectedNonHostCount());
         std::vector<PlayerControl*> eligibleDefenders;
         for (auto player : connectedPlayers) {
             auto tracked = xpTrackedPlayers.find(player->fields.PlayerId);
