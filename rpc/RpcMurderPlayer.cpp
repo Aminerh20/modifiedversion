@@ -485,6 +485,9 @@ void RpcNpiRevive::Process()
     }
 
     PlayerControl_Revive(Player, NULL);
+    PlayerControl_SetRoleInvisibility(Player, false, false, false, NULL);
+    Player->fields.invisibilityAlpha = 0.f;
+    Player->fields.shouldAppearInvisible = false;
     auto* data = GetPlayerData(Player);
     if (data != nullptr) {
         data->fields.RoleType = RoleTypes__Enum::Crewmate;

@@ -263,8 +263,13 @@ namespace Menu {
 #endif
 	}
 
+	static float tabTransition = 1.f;
+	static float tabSelectedOffset = 0.f;
+	static Tabs tabTransitionFrom = Tabs::Settings;
+	static float ambientPulsePhase = 0.f;
+
 	void Init() {
-		ImGui::SetNextWindowSize(ImVec2(600, 450) * State.dpiScale, ImGuiCond_None);
+		ImGui::SetNextWindowSize(ImVec2(720, 610) * State.dpiScale, ImGuiCond_FirstUseEver);
 		ImGui::SetNextWindowBgAlpha(State.MenuThemeColor.w);
 	}
 
@@ -377,12 +382,34 @@ namespace Menu {
 				Menu::Init();
 			std::string modText = std::format("VLX Menu {}", State.SickoVersion);
 			ImGui::Begin("VLX Menu", &State.ShowMenu, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollWithMouse);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.f * State.dpiScale);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
 			static ImVec4 titleCol = State.MenuThemeColor;
 			if (State.RgbMenuTheme)
 				titleCol = State.RgbColor;
 			else
 				titleCol = State.GradientMenuTheme ? State.MenuGradientColor : State.MenuThemeColor;
 			titleCol.w = 1.f;
+			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(titleCol.x, titleCol.y, titleCol.z, 0.28f * State.MenuThemeColor.w));
+
+			if (!State.DisableAnimations) {
+				ambientPulsePhase += ImGui::GetIO().DeltaTime * (State.AnimationSpeed > 0.f ? State.AnimationSpeed : 1.f) * 0.45f;
+			}
+			const float pulse = 0.5f + 0.5f * sinf(ambientPulsePhase);
+			const ImVec2 windowPos = ImGui::GetWindowPos();
+			const ImVec2 windowSize = ImGui::GetWindowSize();
+			ImDrawList* backgroundDrawList = ImGui::GetWindowDrawList();
+			backgroundDrawList->PushClipRect(windowPos, windowPos + windowSize, true);
+			const float pulseAlpha = (0.018f + pulse * 0.018f) * State.MenuThemeColor.w;
+			const float bandWidth = windowSize.x * (0.18f + pulse * 0.08f);
+			const float bandOffset = windowSize.x * (0.12f + pulse * 0.62f);
+			const ImU32 pulseColor = ImGui::GetColorU32(ImVec4(titleCol.x, titleCol.y, titleCol.z, pulseAlpha));
+			backgroundDrawList->AddRectFilled(
+				ImVec2(windowPos.x + bandOffset - bandWidth, windowPos.y),
+				ImVec2(windowPos.x + bandOffset + bandWidth, windowPos.y + windowSize.y),
+				pulseColor);
+			backgroundDrawList->PopClipRect();
+
 			ImGui::TextColored(titleCol, modText.c_str());
 			if ((IsInGame() || IsInLobby()) &&
 				Object_1_IsNotNull((Object_1*)*Game::pLocalPlayer)) {
@@ -401,9 +428,9 @@ namespace Menu {
 			ImGui::SameLine(ImGui::GetWindowWidth() - 19 * State.dpiScale);
 			if (ImGui::Button("-")) State.ShowMenu = false; //minimize button
 			//ImGui::BeginTabBar("AmongUs#TopBar", ImGuiTabBarFlags_NoTabListScrollingButtons);
-			ImGui::BeginChild("###VLXMenu", ImVec2(90 * State.dpiScale, 0), true, ImGuiWindowFlags_NoBackground);
+			ImGui::BeginChild("###VLXMenu", ImVec2(150 * State.dpiScale, 0), true, ImGuiWindowFlags_NoBackground);
 			// Search field
-			ImGui::SetNextItemWidth(70 * State.dpiScale); // Adjust the width of the input box
+			ImGui::SetNextItemWidth(130 * State.dpiScale);
 			if (InputStringWithHint("##Search", "Search...", &State.searchQuery)/* && State.AprilFoolsMode*/) {
 				/*if (ToLower(searchQuery) == StrRev("nosduh")) {
 					State.AprilFoolsMode = !State.AprilFoolsMode;
@@ -418,46 +445,48 @@ namespace Menu {
 				State.searchQuery = "";
 			}
 
-			if (ImGui::Selectable("Settings", openSettings)) {
-				CloseAllOtherTabs(Tabs::Settings);
+			if (!State.DisableAnimations) {
+				tabTransition = tabTransition >= 1.f
+					? 1.f
+					: tabTransition + ImGui::GetIO().DeltaTime * 5.f;
+				tabTransition = (std::min)(tabTransition, 1.f);
 			}
-			if (ImGui::Selectable("Game", openGame)) {
-				CloseAllOtherTabs(Tabs::Game);
-			}
-			if (ImGui::Selectable("Self", openSelf)) {
-				CloseAllOtherTabs(Tabs::Self);
-			}
-			if (ImGui::Selectable("Animations", openAnimations)) {
-				CloseAllOtherTabs(Tabs::Animations);
-			}
-			if (ImGui::Selectable("Radar", openRadar)) {
-				CloseAllOtherTabs(Tabs::Radar);
-			}
-			if (ImGui::Selectable("Replay", openReplay)) {
-				CloseAllOtherTabs(Tabs::Replay);
-			}
-			if (ImGui::Selectable("ESP", openEsp)) {
-				CloseAllOtherTabs(Tabs::Esp);
-			}
-			if ((IsInGame() || IsInLobby()) && ImGui::Selectable("Players", openPlayers)) {
-				CloseAllOtherTabs(Tabs::Players);
-			}
-			if (((IsInGame() && GetPlayerData(*Game::pLocalPlayer)->fields.Tasks != NULL) || (IsInLobby() && IsHost())) && ImGui::Selectable("Tasks", openTasks)) {
-				CloseAllOtherTabs(Tabs::Tasks);
-			}
-			if (IsInGame() && ShipStatus__TypeInfo->static_fields->Instance != NULL && ImGui::Selectable("Sabotage", openSabotage)) {
-				CloseAllOtherTabs(Tabs::Sabotage);
-			}
-			if ((IsInGame() && !State.mapDoors.empty()) && ImGui::Selectable("Doors", openDoors)) {
-				CloseAllOtherTabs(Tabs::Doors);
-			}
-			if (IsHost() && ImGui::Selectable("Host", openHost)) {
-				CloseAllOtherTabs(Tabs::Host);
-			}
+
+			auto DrawRailItem = [&](const char* label, bool selected, Tabs tab) {
+				ImVec4 railColor = selected
+					? titleCol
+					: ImVec4(1.f, 1.f, 1.f, 0.72f * State.MenuThemeColor.w);
+				ImGui::PushStyleColor(ImGuiCol_Text, railColor);
+				ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(titleCol.x, titleCol.y, titleCol.z, 0.18f * State.MenuThemeColor.w));
+				ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(titleCol.x, titleCol.y, titleCol.z, 0.28f * State.MenuThemeColor.w));
+				ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(titleCol.x, titleCol.y, titleCol.z, 0.34f * State.MenuThemeColor.w));
+				bool clicked = ImGui::Selectable(label, selected, 0, ImVec2(0, 32 * State.dpiScale));
+				ImGui::PopStyleColor(4);
+				if (clicked) {
+					tabTransitionFrom = tab;
+					tabTransition = State.DisableAnimations ? 1.f : 0.f;
+					CloseAllOtherTabs(tab);
+				}
+			};
+
+			ImGui::TextDisabled("GENERAL");
+			DrawRailItem("Settings", openSettings, Tabs::Settings);
+			DrawRailItem("Game", openGame, Tabs::Game);
+			DrawRailItem("Self", openSelf, Tabs::Self);
+			DrawRailItem("Animations", openAnimations, Tabs::Animations);
+
+			ImGui::TextDisabled("TOOLS");
+			DrawRailItem("Radar", openRadar, Tabs::Radar);
+			DrawRailItem("Replay", openReplay, Tabs::Replay);
+			DrawRailItem("ESP", openEsp, Tabs::Esp);
+			if (IsInGame() || IsInLobby()) DrawRailItem("Players", openPlayers, Tabs::Players);
+			if ((IsInGame() && GetPlayerData(*Game::pLocalPlayer)->fields.Tasks != NULL) || (IsInLobby() && IsHost())) DrawRailItem("Tasks", openTasks, Tabs::Tasks);
+			if (IsInGame() && ShipStatus__TypeInfo->static_fields->Instance != NULL) DrawRailItem("Sabotage", openSabotage, Tabs::Sabotage);
+			if (IsInGame() && !State.mapDoors.empty()) DrawRailItem("Doors", openDoors, Tabs::Doors);
+			ImGui::TextDisabled("HOST");
+			if (IsHost()) DrawRailItem("Host", openHost, Tabs::Host);
 #ifdef _DEBUG
-			if (State.showDebugTab && ImGui::Selectable("Debug", openDebug)) {
-				CloseAllOtherTabs(Tabs::Debug);
-			}
+			if (State.showDebugTab) DrawRailItem("Debug", openDebug, Tabs::Debug);
 #endif
 			RenderSearchResults();
 
@@ -515,6 +544,8 @@ namespace Menu {
 			ImGui::EndChild();
 
 			//open respective tabs
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha,
+				State.DisableAnimations ? 1.f : tabTransition);
 			if (openSettings) SettingsTab::Render();
 			if (openGame) GameTab::Render();
 			if (openSelf) SelfTab::Render();
@@ -567,6 +598,9 @@ namespace Menu {
 			}
 #endif
 
+			ImGui::PopStyleVar(1);
+			ImGui::PopStyleColor(1);
+			ImGui::PopStyleVar(2);
 			ImGui::End();
 		}
 		catch (...) {
