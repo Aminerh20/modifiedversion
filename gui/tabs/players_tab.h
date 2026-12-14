@@ -72,6 +72,7 @@ namespace PlayersTab {
 	void RecordXpLevelSetCall(PlayerControl* player, uint32_t requestedRawLevel, uint32_t forwardedRawLevel, uint32_t previousRawLevel, uint32_t resultingRawLevel);
 	void RecordXpLevelRpcRequest(PlayerControl* player, int requestedDisplayLevel, uint32_t rpcRawArgument, bool targetValid, const std::string& source);
 	void RecordXpLevelLifecycleEvent(const std::string& event, PlayerControl* player = nullptr, const std::string& details = "");
+	void RecordXpReviveLifecycleEvent(PlayerControl* player, const std::string& stage, const std::string& details = "");
 	void TickXpController();
 	void OnXpControllerGameStarted();
 	void OnXpControllerShushAnimation();

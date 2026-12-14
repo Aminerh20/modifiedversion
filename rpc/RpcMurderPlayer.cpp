@@ -461,6 +461,7 @@ void RpcNpiRevive::Process()
 {
     if (!IsHost() || !IsInGame() || !PlayerSelection(Player).has_value()) return;
 
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "start", "RpcNpiRevive queued");
     auto* client = *Game::pAmongUsClient;
     if (client == nullptr || client->fields.PlayerPrefab == nullptr) return;
 
@@ -470,6 +471,10 @@ void RpcNpiRevive::Process()
 
     fakePlayer->fields.PlayerId = Player->fields.PlayerId;
     fakePlayer->fields._.DespawnOnDestroy = false;
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "fake_created", std::format(
+        "fake_player_id={} fake_net_id={} fake_owner_id={} target_player_id={}",
+        fakePlayer->fields.PlayerId, fakePlayer->fields._.NetId,
+        fakePlayer->fields._.OwnerId, Player->fields.PlayerId));
 
     InnerNetClient_Spawn(
         (InnerNetClient*)client,
@@ -478,12 +483,35 @@ void RpcNpiRevive::Process()
         SpawnFlags__Enum::None,
         NULL);
 
-    PlayerControl_RpcSetRole(fakePlayer, RoleTypes__Enum::Crewmate, true, NULL);
+    auto* roleWriter = InnerNetClient_StartRpcImmediately(
+        (InnerNetClient*)client,
+        fakePlayer->fields._.NetId,
+        uint8_t(RpcCalls__Enum::SetRole),
+        SendOption__Enum::Reliable,
+        -1,
+        NULL);
+    MessageWriter_WriteUShort(roleWriter, (uint16_t)RoleTypes__Enum::Crewmate, NULL);
+    MessageWriter_WriteBoolean(roleWriter, true, NULL);
+    InnerNetClient_FinishRpcImmediately((InnerNetClient*)client, roleWriter, NULL);
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "setrole_sent", std::format(
+        "fake_net_id={} role=crewmate can_override=true", fakePlayer->fields._.NetId));
 
     if (fakePlayer->fields.MyPhysics != nullptr) {
-        InnerNetObject_Despawn((InnerNetObject*)fakePlayer->fields.MyPhysics, NULL);
+        const uint8_t despawnFlag = 4;
+        auto* despawnWriter = MessageWriter_Get(SendOption__Enum::Reliable, NULL);
+        MessageWriter_StartMessage(despawnWriter, 5, NULL);
+        MessageWriter_WriteInt32(despawnWriter, client->fields._.GameId, NULL);
+        MessageWriter_StartMessage(despawnWriter, despawnFlag, NULL);
+        MessageWriter_WritePacked(despawnWriter, fakePlayer->fields.MyPhysics->fields._.NetId, NULL);
+        MessageWriter_EndMessage(despawnWriter, NULL);
+        MessageWriter_EndMessage(despawnWriter, NULL);
+        InnerNetClient_SendOrDisconnect((InnerNetClient*)client, despawnWriter, NULL);
+        MessageWriter_Recycle(despawnWriter, NULL);
+        PlayersTab::RecordXpReviveLifecycleEvent(Player, "fake_physics_despawn_sent", std::format(
+            "fake_physics_net_id={}", fakePlayer->fields.MyPhysics->fields._.NetId));
     }
 
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "before_real_revive", "Calling PlayerControl_Revive");
     PlayerControl_Revive(Player, NULL);
     PlayerControl_SetRoleInvisibility(Player, false, false, false, NULL);
     Player->fields.invisibilityAlpha = 0.f;
@@ -493,6 +521,7 @@ void RpcNpiRevive::Process()
         data->fields.RoleType = RoleTypes__Enum::Crewmate;
         data->fields.IsDead = false;
     }
+    PlayersTab::RecordXpReviveLifecycleEvent(Player, "after_real_revive", "Real target revive and local state cleanup complete");
 }
 RpcVent::RpcVent(PlayerControl* Player, int32_t ventId, bool exit)
 {

@@ -4106,6 +4106,35 @@ namespace PlayersTab {
         RecordXpLevelSnapshot(std::format("{}_snapshot", event));
     }
 
+    void RecordXpReviveLifecycleEvent(
+        PlayerControl* player,
+        const std::string& stage,
+        const std::string& details) {
+        if (!xpLevelRecorderRunning) return;
+        auto* data = player == nullptr ? nullptr : GetPlayerData(player);
+        const bool isDead = data != nullptr && data->fields.IsDead;
+        const RoleTypes__Enum roleType = data == nullptr
+            ? RoleTypes__Enum::Crewmate
+            : data->fields.RoleType;
+        WriteXpLevelRecorderLine(std::format(
+            "event=revive_lifecycle stage={} name={} player_id={} net_id={} owner_id={} role={} is_dead={} role_assigned={} invisibility_alpha={} should_appear_invisible={} details={} {} context={} match_cycle_running={}",
+            XpLevelRecorderQuote(stage),
+            XpLevelRecorderQuote(player == nullptr ? "null" : XpPlayerName(player)),
+            player == nullptr ? 0 : player->fields.PlayerId,
+            player == nullptr ? 0 : player->fields._.NetId,
+            player == nullptr ? 0 : player->fields._.OwnerId,
+            static_cast<uint16_t>(roleType),
+            isDead,
+            player != nullptr && player->fields.roleAssigned,
+            player == nullptr ? 0.f : player->fields.invisibilityAlpha,
+            player != nullptr && player->fields.shouldAppearInvisible,
+            XpLevelRecorderQuote(details),
+            XpLevelRecorderPlayerDetails(player),
+            XpLevelRecorderContext(),
+            IsXpControllerRunning()));
+        RecordXpLevelSnapshot(std::format("revive_{}_snapshot", stage));
+    }
+
     void TickXpLevelRecorder() {
         if (!xpLevelRecorderRunning) return;
         const auto now = std::chrono::steady_clock::now();
