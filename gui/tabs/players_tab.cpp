@@ -1524,35 +1524,7 @@ namespace PlayersTab {
             xpDrainFarmingBonusPlayerIds = std::move(stillConnected);
         }
         else if (unearnedOnly) {
-            const auto addEligible = [&](bool retryPriority) {
-                for (size_t offset = 0;
-                    offset < nonHostPlayers.size()
-                    && impostors.size() < static_cast<size_t>(teamCap);
-                    ++offset) {
-                    const size_t index = (startIndex + offset) % nonHostPlayers.size();
-                    auto player = nonHostPlayers[index];
-                    const auto playerId = player->fields.PlayerId;
-                    auto it = xpTrackedPlayers.find(playerId);
-                    if (it == xpTrackedPlayers.end()
-                        || xpSkippedDisconnectedPlayerIds.contains(playerId)
-                        || xpFarmingCompletedPlayerIds.contains(playerId)
-                        || it->second.has_completed_objective
-                        || it->second.needs_rejoin
-                        || it->second.level_normalization_deferred
-                        || (!retryPriority && it->second.has_farming_attempt)
-                        || (retryPriority != xpFarmingRetryPlayerIds.contains(playerId))) continue;
-                    impostors.push_back(player);
-                    lastSelectedIndex = index;
-                }
-            };
-
-            if (UsesXpFarmingChatConfirmation()) {
-                addEligible(true);
-                addEligible(false);
-            }
-            else {
-                selectImpostors(true);
-            }
+            selectImpostors(false);
             for (size_t offset = 0;
                 offset < nonHostPlayers.size()
                 && impostors.size() < static_cast<size_t>(teamCap);
@@ -1659,8 +1631,9 @@ namespace PlayersTab {
             xpTrackedPlayers[player->fields.PlayerId].has_farming_attempt = true;
         }
         LogXpControllerEvent(std::format(
-            "Farming batch fill invariant: connectedNonHost={}, teamCap={}, eligibleAssigned={}, underfilled={}.",
+            "Farming batch fill invariant: connectedNonHost={}, unfinishedCount={}, teamCap={}, eligibleAssigned={}, underfilled={}.",
             participantCount,
+            CountXpUnfinishedParticipants(),
             teamCap,
             impostors.size(),
             impostors.size() < static_cast<size_t>((std::max)(teamCap, 0))));
