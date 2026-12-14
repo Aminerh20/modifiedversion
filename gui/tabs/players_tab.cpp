@@ -346,6 +346,8 @@ namespace PlayersTab {
         return static_cast<int>((std::min)(balancedTeamSize, maxImpostors));
     }
 
+    static size_t GetConnectedNonHostCount();
+
     static size_t CountXpUnfinishedParticipants() {
         size_t count = 0;
         for (const auto& [playerId, tracked] : xpTrackedPlayers) {
